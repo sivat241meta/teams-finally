@@ -47,7 +47,8 @@ resolver.define(
     if (firstRun) {
       try {
         sync = await refreshTeams(accountId, { force: true, cloudId: req.context.cloudId });
-        await sweep({ budget: 40, teams: Object.keys(await loadTeamCache()) });
+        // Keep the first visit well inside the resolver time limit; the 5-minute sweep indexes the rest.
+        await sweep({ budget: 20, teams: Object.keys(await loadTeamCache()) });
       } catch (e) {
         sync = { error: e.message };
       }

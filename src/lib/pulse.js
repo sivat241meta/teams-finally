@@ -69,14 +69,15 @@ export async function pulseForUser(userClient, accountId, { limit = 8 } = {}) {
     results.push(...batch.filter(Boolean));
   }
 
-  // Busy teams first (highest pressure), then the user's quiet teams. Other teams only if they have work.
+  // Order: busy real teams (by pressure), then the user's quiet teams, then teams with no members.
+  const tier = (w) => (w.memberCount > 0 && w.open > 0 ? 0 : w.memberCount > 0 ? 1 : 2);
   const visible = results
     .filter((w) => w.isMine || w.open > 0)
     .sort(
       (a, b) =>
-        Number(b.open > 0) - Number(a.open > 0) ||
-        Number(b.memberCount > 0) - Number(a.memberCount > 0) ||
+        tier(a) - tier(b) ||
         (b.pressure ?? -1) - (a.pressure ?? -1) ||
+        b.open - a.open ||
         Number(b.isMine) - Number(a.isMine) ||
         a.name.localeCompare(b.name)
     )
