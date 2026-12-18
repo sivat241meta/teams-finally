@@ -1,9 +1,9 @@
-# Teams, Finally: video script (about 3.5 minutes)
+# Teams, Finally: video script
 
-- **Target length:** 3:30 (the rules allow under 5 minutes).
-- **Upload:** public on YouTube, in English, with captions on.
+- **Published cut:** 2:32, 1440p60, with captions burned in. It tells the same story as this longer working script (problem → See → Share → Balance → Ask → under the hood).
+- **Upload:** public on YouTube, in English.
 - **Data:** synthetic only. A test site, its seeded people, and the app's sample work items.
-- **Audio:** voice-over only. No music, no sound effects.
+- **Audio:** AI voice-over (Gemini TTS) plus soft UI clicks generated in code. No music.
 - **Visuals:** no logos, and no third-party trademarks on screen (see "Before recording").
 
 The demo follows JUDGES.md (steps 2–13), so what judges see in the video is what they can repeat. The numbers below are the real ones from our test site. If a re-recording gives different numbers, say what the screen shows.
