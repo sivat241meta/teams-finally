@@ -102,7 +102,7 @@ export async function rememberTeams(teams) {
     if (!team || !team.id) continue;
     const existing = await kvs.get(`team:${team.id}`);
     if (!existing) {
-      await kvs.set(`team:${team.id}`, { id: team.id, name: team.name, avatar: team.avatar || null, members: null, refreshedAt: null });
+      await kvs.set(`team:${team.id}`, { id: team.id, name: team.name || 'Unnamed team', avatar: team.avatar || null, members: null, refreshedAt: null });
       fresh.push(team.id);
     }
   }

@@ -152,10 +152,8 @@ export function jqlString(value) {
 export function findTeamByName(teamCache, name) {
   if (!name) return null;
   const wanted = String(name).trim().toLowerCase();
-  const teams = Object.values(teamCache || {});
-  return (
-    teams.find((t) => String(t.name).toLowerCase() === wanted) ||
-    teams.find((t) => String(t.name).toLowerCase().includes(wanted)) ||
-    null
-  );
+  // Teams without a name can't be matched by name (and must not match the text "undefined").
+  const teams = Object.values(teamCache || {}).filter((t) => t && t.name);
+  const norm = (t) => String(t.name).trim().toLowerCase();
+  return teams.find((t) => norm(t) === wanted) || teams.find((t) => norm(t).includes(wanted)) || null;
 }
