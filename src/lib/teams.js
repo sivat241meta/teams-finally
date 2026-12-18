@@ -33,18 +33,40 @@ const TEAM_MEMBERS_QUERY = `
     }
   }`;
 
-/** Runs a Teamwork Graph query as the signed-in user and returns `data` (throws on errors). */
+/** Small sleep helper for retries. */
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Runs a Teamwork Graph query as the signed-in user and returns `data`.
+ *
+ * Teamwork Graph can answer HTTP 200 with a retryable error such as PERMISSION_RATE_LIMITED
+ * ("Permission checks are temporarily unavailable"). We retry those with back-off, and we throw on any
+ * remaining error so callers never mistake a failed call for "this team has no members".
+ */
 async function twg(query, variables, cloudId) {
-  // The Teamwork Graph gateway needs to know which site the query is for. Forge may add this itself;
-  // we send it explicitly (as the documented X-Query-Context header) to be safe.
+  // The Teamwork Graph gateway needs to know which site the query is for (documented X-Query-Context header).
   const headers = cloudId ? { 'X-Query-Context': `ari:cloud:jira::site/${cloudId}` } : undefined;
-  const res = await api.asUser().requestTeamworkGraph(query, variables, undefined, undefined, headers);
-  const body = await res.json();
-  if (!res.ok || (body.errors && body.errors.length && !body.data)) {
-    const message = body.errors ? body.errors.map((e) => e.message).join('; ') : `HTTP ${res.status}`;
-    throw new Error(`Teamwork Graph: ${message}`);
+  const delays = [500, 1200, 2500, 4000];
+  let lastError = 'unknown error';
+  for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+    const res = await api.asUser().requestTeamworkGraph(query, variables, undefined, undefined, headers);
+    let body = {};
+    try {
+      body = await res.json();
+    } catch (e) {
+      body = {};
+    }
+    const errors = body.errors || [];
+    if (res.ok && errors.length === 0) return body.data || {};
+    lastError = errors.length ? errors.map((e) => e.message).join('; ') : `HTTP ${res.status}`;
+    const retryable =
+      res.status === 429 ||
+      res.status >= 500 ||
+      errors.some((e) => (e.extensions && (e.extensions.retryable || e.extensions.code === 'PERMISSION_RATE_LIMITED')));
+    if (!retryable || attempt === delays.length) break;
+    await pause(delays[attempt] + Math.floor(Math.random() * 300));
   }
-  return body.data || {};
+  throw new Error(`Teamwork Graph: ${lastError.slice(0, 300)}`);
 }
 
 /** Teams the given user belongs to, as [{ id, name, avatar }]. */
@@ -124,8 +146,16 @@ export async function refreshTeams(accountId, { force = false, cloudId } = {}) {
   }
 
   // (a) the signed-in user's own teams
-  const myTeams = await fetchUserTeams(accountId, cloudId);
-  await kvs.set(`user:${accountId}:teams`, myTeams.map((t) => t.id));
+  let myTeams = [];
+  let myTeamsError = null;
+  try {
+    myTeams = await fetchUserTeams(accountId, cloudId);
+    await kvs.set(`user:${accountId}:teams`, myTeams.map((t) => t.id));
+  } catch (e) {
+    // Keep going: we can still refresh the teams found on work items.
+    myTeamsError = e.message;
+    console.warn(`Could not read the user's teams: ${e.message}`);
+  }
 
   // (b) teams used on issues the user can see (Jira's Team field)
   const discovered = [];
@@ -144,10 +174,10 @@ export async function refreshTeams(accountId, { force = false, cloudId } = {}) {
   const changedTeams = [];
   const failedTeams = [];
   const byId = Object.fromEntries([...myTeams, ...discovered].map((t) => [t.id, t]));
-  // Fetch members five teams at a time to stay well inside the resolver time limit.
-  for (let i = 0; i < ids.length; i += 5) {
+  // Fetch members two teams at a time: gentle on Teamwork Graph's permission service, still fast.
+  for (let i = 0; i < ids.length; i += 2) {
     await Promise.all(
-      ids.slice(i, i + 5).map(async (id) => {
+      ids.slice(i, i + 2).map(async (id) => {
         const old = (await kvs.get(`team:${id}`)) || { id };
         let members;
         try {
@@ -172,7 +202,7 @@ export async function refreshTeams(accountId, { force = false, cloudId } = {}) {
   await addToList('teams:reindex', changedTeams);
   const now = new Date().toISOString();
   await kvs.set('sync:last', now);
-  return { skipped: false, teams: ids.length, myTeams: myTeams.length, changedTeams, failedTeams, lastSync: now };
+  return { skipped: false, teams: ids.length, myTeams: myTeams.length, changedTeams, failedTeams, lastSync: now, error: myTeamsError || undefined };
 }
 
 /** The signed-in user's team ids from the last refresh (empty if never synced). */
