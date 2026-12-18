@@ -157,7 +157,8 @@ export async function refreshTeams(accountId, { force = false, cloudId } = {}) {
           failedTeams.push(id);
           return;
         }
-        if (old.members && membersChanged(old.members, members)) changedTeams.push(id);
+        // Re-index a team's tickets when its members were loaded for the first time or changed.
+        if (!old.members || membersChanged(old.members, members)) changedTeams.push(id);
         await kvs.set(`team:${id}`, {
           id,
           name: (byId[id] && byId[id].name) || old.name || 'Unnamed team',
