@@ -1,0 +1,329 @@
+/**
+ * Teams, Finally: every Forge function the manifest points at lives here.
+ *
+ *  - resolver           : backend for the global page and the issue panel (runs per user request)
+ *  - onIssueEvent       : product trigger for issue created / updated (re-indexes when the Team field changes)
+ *  - onSweep            : scheduled trigger every 5 minutes (back-fill, catch-up, membership changes)
+ *  - action*            : Rovo agent actions, also exposed as MCP tools
+ */
+import Resolver from '@forge/resolver';
+import api, { route } from '@forge/api';
+import { kvs } from '@forge/kvs';
+import { refreshTeams, loadTeamCache } from './lib/teams';
+import { indexIssue, sweep, getSettings } from './lib/indexer';
+import { pulseForUser, myTeamsWork, teamWorkload, teamByName } from './lib/pulse';
+import { listProjects, loadSample, removeSample } from './lib/sample';
+import { getIssue, getTeamFieldId, userHasPermission } from './lib/jira';
+import { teamIdFromAri, jqlString, PROPERTY_KEY } from './lib/logic';
+
+const resolver = new Resolver();
+
+/** Wraps a resolver so the UI always receives either data or { error } (never an unhandled crash). */
+const safe = (fn) => async (req) => {
+  try {
+    return await fn(req);
+  } catch (e) {
+    console.error(e);
+    return { error: e.message || String(e) };
+  }
+};
+
+async function isAdmin() {
+  return userHasPermission(api.asUser(), 'ADMINISTER');
+}
+
+// ---------------------------------------------------------------- global page
+
+resolver.define(
+  'bootstrap',
+  safe(async (req) => {
+    const accountId = req.context.accountId;
+    let sync;
+    try {
+      sync = await refreshTeams(accountId, { cloudId: req.context.cloudId });
+    } catch (e) {
+      sync = { error: e.message };
+    }
+    const [admin, settings, teamFieldId, lastSweep, sample] = await Promise.all([
+      isAdmin().catch(() => false),
+      getSettings(),
+      getTeamFieldId(api.asApp()).catch(() => null),
+      kvs.get('sweep:last'),
+      kvs.get('sample:last'),
+    ]);
+    return { accountId, isAdmin: admin, sync, settings, teamFieldId, lastSweep: lastSweep || null, sample: sample || null };
+  })
+);
+
+resolver.define(
+  'syncTeams',
+  safe(async (req) => {
+    const sync = await refreshTeams(req.context.accountId, { force: true, cloudId: req.context.cloudId });
+    // Index a first batch straight away so the demo works without waiting for the 5-minute sweep.
+    const stats = await sweep({ budget: 40 });
+    return { ...sync, reindexed: stats.membershipReindexed + stats.backfilled + stats.caughtUp };
+  })
+);
+
+resolver.define(
+  'getPulse',
+  safe(async (req) => pulseForUser(api.asUser(), req.context.accountId))
+);
+
+resolver.define(
+  'getMyTeamsWork',
+  safe(async () => myTeamsWork(api.asUser()))
+);
+
+resolver.define(
+  'listProjects',
+  safe(async () => listProjects())
+);
+
+resolver.define(
+  'loadSample',
+  safe(async (req) => {
+    if (!(await isAdmin())) return { error: 'Only Jira admins can load sample data.' };
+    if (!req.payload || !req.payload.projectKey) return { error: 'Pick a project first.' };
+    return loadSample(req.context.accountId, req.payload.projectKey);
+  })
+);
+
+resolver.define(
+  'removeSample',
+  safe(async () => {
+    if (!(await isAdmin())) return { error: 'Only Jira admins can remove sample data.' };
+    return removeSample();
+  })
+);
+
+resolver.define(
+  'saveSettings',
+  safe(async (req) => {
+    if (!(await isAdmin())) return { error: 'Only Jira admins can change notification settings.' };
+    const next = { ...(await getSettings()), notify: Boolean(req.payload && req.payload.notify) };
+    await kvs.set('settings', next);
+    return next;
+  })
+);
+
+// ---------------------------------------------------------------- issue panel
+
+/** Builds everything the issue panel shows for the issue in the current context. */
+async function issueTeamsView(issueKey) {
+  const user = api.asUser();
+  const teamFieldId = await getTeamFieldId(api.asApp());
+  // Reading as the user doubles as a permission check: it fails if they cannot see the issue.
+  const issue = await getIssue(user, issueKey, teamFieldId);
+  const doc = (issue.properties && issue.properties[PROPERTY_KEY]) || {};
+  const raw = teamFieldId ? issue.fields[teamFieldId] : null;
+  const primaryTeam = raw && raw.id ? { id: teamIdFromAri(raw.id), name: raw.name || raw.title } : null;
+  const alsoInvolves = doc.alsoInvolves || [];
+  const cache = await loadTeamCache();
+  const teamRefs = [primaryTeam, ...alsoInvolves].filter(Boolean);
+  const teams = teamRefs.map((t) => {
+    const cached = cache[t.id];
+    return {
+      id: t.id,
+      name: (cached && cached.name) || t.name,
+      members: (cached && cached.members) || [],
+      membersKnown: Boolean(cached && Array.isArray(cached.members)),
+    };
+  });
+  const canEdit = await userHasPermission(user, 'EDIT_ISSUES', issue.key).catch(() => false);
+  const options = Object.values(cache)
+    .filter((t) => !primaryTeam || t.id !== primaryTeam.id)
+    .map((t) => ({ id: t.id, name: t.name }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  return {
+    issueKey: issue.key,
+    primaryTeam,
+    alsoInvolves,
+    teams,
+    options,
+    canEdit,
+    needsSync: teams.some((t) => !t.membersKnown),
+    jql: {
+      myTeams: 'teamMember = currentUser() AND statusCategory != Done',
+      thisTicketTeams: teams.length ? teams.map((t) => `teamId = ${jqlString(t.id)}`).join(' OR ') : '',
+    },
+  };
+}
+
+function contextIssueKey(req) {
+  const ext = req.context.extension || {};
+  return (ext.issue && (ext.issue.key || ext.issue.id)) || null;
+}
+
+resolver.define(
+  'getIssueTeams',
+  safe(async (req) => {
+    const key = contextIssueKey(req);
+    if (!key) return { error: 'No work item in context.' };
+    return issueTeamsView(key);
+  })
+);
+
+resolver.define(
+  'saveAlsoInvolves',
+  safe(async (req) => {
+    const key = contextIssueKey(req);
+    if (!key) return { error: 'No work item in context.' };
+    if (!(await userHasPermission(api.asUser(), 'EDIT_ISSUES', key))) {
+      return { error: 'You need permission to edit this work item.' };
+    }
+    const cache = await loadTeamCache();
+    const ids = [...new Set(((req.payload && req.payload.teamIds) || []).map(teamIdFromAri))];
+    const alsoInvolves = ids.filter((id) => cache[id]).map((id) => ({ id, name: cache[id].name }));
+    const result = await indexIssue(key, { alsoInvolves, notify: true, actorAccountId: req.context.accountId, cache });
+    return { ...(await issueTeamsView(key)), notified: result.notified || 0 };
+  })
+);
+
+export const resolverHandler = resolver.getDefinitions();
+export { resolverHandler as resolver };
+
+// ---------------------------------------------------------------- background jobs
+
+/** Product trigger: issue created or updated (events caused by this app are filtered out). */
+export async function onIssueEvent(event) {
+  try {
+    const key = event.issue && (event.issue.key || event.issue.id);
+    if (!key) return;
+    const isCreate = event.eventType === 'avi:jira:created:issue';
+    if (!isCreate) {
+      const teamFieldId = await getTeamFieldId(api.asApp());
+      const items = (event.changelog && event.changelog.items) || [];
+      const teamChanged = items.some((item) => item.fieldId === teamFieldId || /^team$/i.test(item.field || ''));
+      if (!teamChanged) return;
+    }
+    await indexIssue(key, { notify: true, actorAccountId: event.atlassianId });
+  } catch (e) {
+    console.error(`onIssueEvent failed: ${e.message}`);
+  }
+}
+
+/** Scheduled trigger: every five minutes. */
+export async function onSweep() {
+  try {
+    const stats = await sweep({ budget: 150 });
+    console.log(`Sweep done: ${JSON.stringify(stats)}`);
+  } catch (e) {
+    console.error(`Sweep failed: ${e.message}`);
+  }
+}
+
+// ---------------------------------------------------------------- Rovo actions / MCP tools
+
+/** Site URL for links in agent answers (cached). */
+async function siteUrl() {
+  const cached = await kvs.get('cfg:baseUrl');
+  if (cached) return cached;
+  const res = await api.asApp().requestJira(route`/rest/api/3/serverInfo`);
+  const data = await res.json();
+  if (data.baseUrl) await kvs.set('cfg:baseUrl', data.baseUrl);
+  return data.baseUrl || '';
+}
+
+function accountIdFrom(payload, context) {
+  return (
+    (context && context.principal && context.principal.accountId) ||
+    (context && context.accountId) ||
+    (payload && payload.context && payload.context.accountId) ||
+    null
+  );
+}
+
+function searchLink(base, jql) {
+  return `${base}/issues/?jql=${encodeURIComponent(jql)}`;
+}
+
+async function knownTeamNames() {
+  return Object.values(await loadTeamCache()).map((t) => t.name).sort();
+}
+
+/** Action: workload for one team. Input: teamName. */
+export async function actionTeamWorkload(payload) {
+  try {
+    const team = await teamByName(payload && payload.teamName);
+    if (!team) {
+      return { found: false, message: `No team called "${payload && payload.teamName}". Known teams: ${(await knownTeamNames()).join(', ')}` };
+    }
+    const base = await siteUrl();
+    const w = await teamWorkload(api.asUser(), team);
+    return {
+      team: w.name,
+      openWorkItems: w.open,
+      overdue: w.overdue,
+      unassigned: w.unassigned,
+      perPerson: w.people.map((p) => `${p.name}: ${p.open}`),
+      rebalanceSuggestion: w.hint ? `Move about ${w.hint.move} items from ${w.hint.from.name} (${w.hint.from.open}) to ${w.hint.to.name} (${w.hint.to.open}).` : 'Workload is reasonably even.',
+      examples: w.sample.map((i) => ({ key: i.key, summary: i.summary, assignee: i.assignee || 'Unassigned', due: i.duedate, url: `${base}/browse/${i.key}` })),
+      searchUrl: searchLink(base, w.jql),
+      note: 'Counts are exact results of a Jira search, not estimates.',
+    };
+  } catch (e) {
+    return { error: e.message };
+  }
+}
+
+/** Action: open work for every team the user belongs to. Input: limit (optional). */
+export async function actionMyTeamsWork(payload) {
+  try {
+    const limit = Math.min(50, Math.max(1, Number((payload && payload.limit) || 20)));
+    const base = await siteUrl();
+    const result = await myTeamsWork(api.asUser(), limit);
+    return {
+      count: result.issues.length,
+      items: result.issues.map((i) => ({ ...i, url: `${base}/browse/${i.key}` })),
+      searchUrl: searchLink(base, result.jql),
+      jql: result.jql,
+    };
+  } catch (e) {
+    return { error: e.message };
+  }
+}
+
+/** Action: rank the user's teams (and other active teams) by workload pressure. */
+export async function actionOverloadedTeams(payload, context) {
+  try {
+    const accountId = accountIdFrom(payload, context);
+    const base = await siteUrl();
+    const pulse = await pulseForUser(api.asUser(), accountId, { limit: 10 });
+    const ranked = [...pulse.teams].sort((a, b) => b.pressure - a.pressure);
+    return {
+      teams: ranked.map((t) => ({
+        team: t.name,
+        yourTeam: Boolean(t.isMine),
+        pressureScore: t.pressure,
+        open: t.open,
+        overdue: t.overdue,
+        unassigned: t.unassigned,
+        busiestPerson: t.busiest ? `${t.busiest.name} (${t.busiest.open})` : null,
+        rebalanceSuggestion: t.hint ? `Move about ${t.hint.move} from ${t.hint.from.name} to ${t.hint.to.name}` : null,
+        searchUrl: searchLink(base, t.jql),
+      })),
+      note: 'pressureScore weighs open, overdue (x3) and unassigned (x2) work per team member. Counts are exact.',
+    };
+  } catch (e) {
+    return { error: e.message };
+  }
+}
+
+/** Action: who is on a team. Input: teamName. */
+export async function actionTeamMembers(payload) {
+  try {
+    const team = await teamByName(payload && payload.teamName);
+    if (!team) {
+      return { found: false, message: `No team called "${payload && payload.teamName}". Known teams: ${(await knownTeamNames()).join(', ')}` };
+    }
+    return {
+      team: team.name,
+      memberCount: (team.members || []).length,
+      members: (team.members || []).map((m) => m.name),
+      lastRefreshed: team.refreshedAt,
+    };
+  } catch (e) {
+    return { error: e.message };
+  }
+}

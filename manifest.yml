@@ -1,0 +1,190 @@
+modules:
+  # Team Pulse / My teams' work / Setup
+  jira:globalPage:
+    - key: teams-finally-page
+      resource: main-ui-kit/entry
+      resolver:
+        function: resolver
+      render: native
+      title: Teams, Finally
+
+  # "Teams" panel on every work item: primary team, "Also involves" teams, members
+  jira:issuePanel:
+    - key: teams-finally-panel
+      resource: main-ui-kit/entry-2
+      resolver:
+        function: resolver
+      render: native
+      title: Teams
+      icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
+
+  # Jira indexes these fields of the `teamsFinally` issue property, which makes them searchable in JQL.
+  jira:entityProperty:
+    - key: teams-finally-index
+      entityType: issue
+      propertyKey: teamsFinally
+      values:
+        - path: members
+          type: user
+          searchAlias: teamMember
+        - path: teamNames
+          type: string
+          searchAlias: teamName
+        - path: teamIds
+          type: string
+          searchAlias: teamId
+        - path: teamCount
+          type: number
+          searchAlias: teamCount
+        - path: sortName
+          type: string
+          searchAlias: teamSort
+
+  trigger:
+    - key: teams-finally-issue-events
+      function: on-issue-event
+      events:
+        - avi:jira:created:issue
+        - avi:jira:updated:issue
+      filter:
+        ignoreSelf: true
+
+  scheduledTrigger:
+    - key: teams-finally-sweep
+      function: on-sweep
+      interval: fiveMinute
+
+  rovo:agent:
+    - key: teams-finally-agent
+      name: Teams, Finally
+      description: Answers questions about your teams' work and workload with exact numbers from Jira and Teamwork Graph.
+      prompt: |
+        You are "Teams, Finally", an assistant that helps people understand the work of their Atlassian teams in Jira.
+        Always call an action to get numbers. Never estimate, guess or invent counts, names or work items.
+        - For "what is my team working on" or "my teams' work", call list-my-teams-work.
+        - For a named team's workload, call get-team-workload with the team name.
+        - For "which team is overloaded", "who needs help" or comparisons between teams, call find-overloaded-teams.
+        - For "who is on team X", call get-team-members.
+        Answer in short, plain sentences. Lead with the key number. Show work items as links using the url field.
+        When an action returns a rebalanceSuggestion, mention it as a suggestion, never as an instruction.
+        If an action returns found=false, list the known team names it returns and ask which one the user meant.
+        If an action returns an error that mentions Teamwork Graph or empty teams, tell the user to open
+        Apps > Teams, Finally once so the team list can sync.
+        Always end with the searchUrl so the user can open the same results in Jira.
+      conversationStarters:
+        - Which of my teams is overloaded this week?
+        - What is my team working on?
+        - Who is on the Legal team?
+      actions:
+        - get-team-workload
+        - list-my-teams-work
+        - find-overloaded-teams
+        - get-team-members
+
+  action:
+    - key: get-team-workload
+      name: Get team workload
+      function: action-team-workload
+      actionVerb: GET
+      description: |
+        Returns exact open, overdue and unassigned work-item counts for one Atlassian team, the open count per
+        team member, a rebalance suggestion and example work items with links.
+      inputs:
+        teamName:
+          title: Team name
+          type: string
+          required: true
+          description: The name of the Atlassian team, for example "Legal" or "Front End Wizards".
+    - key: list-my-teams-work
+      name: List my teams' work
+      function: action-my-teams-work
+      actionVerb: GET
+      description: |
+        Lists open Jira work items that belong to any team the current user is a member of
+        (via the team on the work item or an "Also involves" team), newest first, with links.
+      inputs:
+        limit:
+          title: Maximum items
+          type: integer
+          required: false
+          description: How many work items to return (1-50, default 20).
+    - key: find-overloaded-teams
+      name: Find overloaded teams
+      function: action-overloaded-teams
+      actionVerb: GET
+      description: |
+        Ranks the current user's teams and other active teams by workload pressure (open, overdue and unassigned
+        work per member) and names the busiest person in each team.
+      inputs:
+        scope:
+          title: Scope
+          type: string
+          required: false
+          description: Optional note about which teams to focus on; all known active teams are ranked.
+    - key: get-team-members
+      name: Get team members
+      function: action-team-members
+      actionVerb: GET
+      description: Lists the members of one Atlassian team by team name.
+      inputs:
+        teamName:
+          title: Team name
+          type: string
+          required: true
+          description: The name of the Atlassian team.
+
+  rovo:mcp:
+    - key: teams-finally-mcp
+      name: Teams Finally
+      tools:
+        - get-team-workload
+        - list-my-teams-work
+        - find-overloaded-teams
+        - get-team-members
+
+  function:
+    - key: resolver
+      handler: index.resolver
+    - key: on-issue-event
+      handler: index.onIssueEvent
+    - key: on-sweep
+      handler: index.onSweep
+      timeoutSeconds: 300
+    - key: action-team-workload
+      handler: index.actionTeamWorkload
+    - key: action-my-teams-work
+      handler: index.actionMyTeamsWork
+    - key: action-overloaded-teams
+      handler: index.actionOverloadedTeams
+    - key: action-team-members
+      handler: index.actionTeamMembers
+
+resources:
+  - key: main-ui-kit
+    path: src/frontend/main-ui-kit
+    entry:
+      entry: jira-global-page.jsx
+      entry-2: jira-issue-panel.jsx
+
+permissions:
+  scopes:
+    - read:jira-work
+    - write:jira-work
+    - read:jira-user
+    - storage:app
+    - read:graph:user:atlassian
+    - read:graph:team:atlassian
+
+app:
+  runtime:
+    name: nodejs26.x
+    memoryMB: 256
+    architecture: arm64
+  rovo:
+    tag: teams
+    description: Team-based Jira search and exact team workload from Teamwork Graph
+    keywords:
+      - team-workload
+      - team-search
+      - teams
+  id: ari:cloud:ecosystem::app/7866ea12-0d63-4e1a-aaac-49a658532632

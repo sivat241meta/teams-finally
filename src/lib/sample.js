@@ -1,0 +1,209 @@
+/**
+ * One-click sample data for demos and judges.
+ *
+ * Creates 15 work items in a project the admin picks, spread over three real teams from the site,
+ * with a deliberately uneven workload (one overloaded person, some unassigned and overdue work, some
+ * items that involve two teams). Everything is labelled `teams-finally-sample` so it can be removed.
+ */
+import api, { route } from '@forge/api';
+import { kvs } from '@forge/kvs';
+import { getTeamFieldId } from './jira';
+import { indexIssue } from './indexer';
+import { loadTeamCache, cachedUserTeamIds } from './teams';
+
+export const SAMPLE_LABEL = 'teams-finally-sample';
+
+// [summary, teamSlot, assigneeSlot (index into team members, null = unassigned), dueInDays, alsoInvolvesSlot]
+const PLAN = [
+  ['Renew SSL certificates for the customer portal', 0, 0, -3, null],
+  ['Fix timeout on the expense approval screen', 0, 0, -1, null],
+  ['Update the new-joiner laptop checklist', 0, 0, 4, null],
+  ['Review access for contractors leaving this month', 0, 0, 6, 2],
+  ['Document the incident review process', 0, 1, 9, null],
+  ['Triage backlog of support emails', 0, null, 2, null],
+  ['Prepare quarterly service health report', 0, null, 12, null],
+  ['Design refreshed onboarding portal page', 1, 0, 5, 0],
+  ['Accessibility fixes for the request form', 1, 0, -2, null],
+  ['Translate help-centre articles to Spanish', 1, 1, 10, null],
+  ['Plan the 2027 roadmap workshop', 1, null, 14, null],
+  ['Clean up unused dashboard widgets', 1, null, 8, 0],
+  ['Review the vendor data-processing agreement', 2, 0, 3, null],
+  ['Update the remote-work policy page', 2, 1, 15, 1],
+  ['Answer audit questions about ticket retention', 2, null, -4, null],
+];
+
+function isoDay(offsetDays) {
+  const d = new Date();
+  d.setUTCDate(d.getUTCDate() + offsetDays);
+  return d.toISOString().slice(0, 10);
+}
+
+/** Projects where the signed-in user can create work items. */
+export async function listProjects() {
+  const res = await api.asUser().requestJira(route`/rest/api/3/project/search?action=create&maxResults=50&orderBy=name`);
+  if (!res.ok) throw new Error(`Listing projects failed (${res.status})`);
+  const data = await res.json();
+  return (data.values || []).map((p) => ({ key: p.key, name: p.name, type: p.projectTypeKey }));
+}
+
+/** Picks three teams that have known members, preferring the signed-in user's teams. */
+async function pickTeams(accountId) {
+  const cache = await loadTeamCache();
+  const mine = await cachedUserTeamIds(accountId);
+  const withMembers = (t) => t && Array.isArray(t.members) && t.members.length >= 2;
+  const ordered = [...mine.map((id) => cache[id]), ...Object.values(cache)].filter(withMembers);
+  const unique = [...new Map(ordered.map((t) => [t.id, t])).values()];
+  return { teams: unique.slice(0, 3), mine };
+}
+
+async function issueTypeFor(projectKey) {
+  const res = await api.asUser().requestJira(route`/rest/api/3/issue/createmeta/${projectKey}/issuetypes`);
+  if (!res.ok) throw new Error(`Reading issue types failed (${res.status})`);
+  const data = await res.json();
+  const types = (data.issueTypes || data.values || []).filter((t) => !t.subtask);
+  const preferred = types.find((t) => /^(task|service request|request)$/i.test(t.name)) || types[0];
+  if (!preferred) throw new Error(`No usable work type in ${projectKey}`);
+  return preferred.id;
+}
+
+/** Bulk-creates issues; returns [{ ok, key, error }] in the same order as `issueUpdates`. */
+async function bulkCreate(issueUpdates) {
+  const res = await api.asUser().requestJira(route`/rest/api/3/issue/bulk`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ issueUpdates }),
+  });
+  const data = await res.json();
+  const results = issueUpdates.map(() => ({ ok: false }));
+  (data.issues || []).forEach((created, i) => {
+    // The API returns created issues in order, skipping failed elements; map errors by failedElementNumber.
+    results[i] = { ok: true, key: created.key };
+  });
+  if ((data.errors || []).length) {
+    // Rebuild the mapping precisely when some elements failed.
+    const failed = new Map(data.errors.map((e) => [e.failedElementNumber, e]));
+    let createdIndex = 0;
+    for (let i = 0; i < issueUpdates.length; i += 1) {
+      if (failed.has(i)) {
+        const err = failed.get(i);
+        results[i] = { ok: false, error: JSON.stringify((err.elementErrors && err.elementErrors.errors) || err).slice(0, 200) };
+      } else {
+        results[i] = { ok: true, key: data.issues[createdIndex].key };
+        createdIndex += 1;
+      }
+    }
+  }
+  return results;
+}
+
+/**
+ * Creates the sample work items and indexes them.
+ * @returns { created: [...], expected: {...}, warnings: [...] }
+ */
+export async function loadSample(accountId, projectKey) {
+  const { teams, mine } = await pickTeams(accountId);
+  if (teams.length < 2) {
+    throw new Error('Need at least 2 teams with 2+ members. Open "Sync teams" first, or create teams at home.atlassian.com.');
+  }
+  while (teams.length < 3) teams.push(teams[teams.length - 1]);
+  const teamFieldId = await getTeamFieldId(api.asUser());
+  const issueTypeId = await issueTypeFor(projectKey);
+  const warnings = [];
+
+  const build = (row, { withTeam, withAssignee }) => {
+    const [summary, teamSlot, assigneeSlot, due] = row;
+    const team = teams[teamSlot];
+    const fields = {
+      project: { key: projectKey },
+      issuetype: { id: issueTypeId },
+      summary,
+      labels: [SAMPLE_LABEL],
+      duedate: isoDay(due),
+    };
+    if (withTeam && teamFieldId) fields[teamFieldId] = team.id;
+    if (withAssignee && assigneeSlot !== null && team.members[assigneeSlot]) {
+      fields.assignee = { accountId: team.members[assigneeSlot].accountId };
+    }
+    return { fields };
+  };
+
+  // Try the richest version first, then fall back field by field for items Jira rejects
+  // (for example when the Team field is not on the project's create screen).
+  let results = await bulkCreate(PLAN.map((row) => build(row, { withTeam: true, withAssignee: true })));
+  const attempts = [
+    { withTeam: true, withAssignee: false },
+    { withTeam: false, withAssignee: true },
+    { withTeam: false, withAssignee: false },
+  ];
+  const teamFieldUsed = PLAN.map(() => true);
+  for (const attempt of attempts) {
+    const retry = results.map((r, i) => (r.ok ? null : i)).filter((i) => i !== null);
+    if (!retry.length) break;
+    const retried = await bulkCreate(retry.map((i) => build(PLAN[i], attempt)));
+    retry.forEach((planIndex, j) => {
+      if (retried[j].ok) {
+        results[planIndex] = retried[j];
+        teamFieldUsed[planIndex] = attempt.withTeam;
+      }
+    });
+  }
+  if (results.some((r) => !r.ok)) warnings.push(`${results.filter((r) => !r.ok).length} items could not be created: ${results.find((r) => !r.ok).error}`);
+  if (teamFieldUsed.some((used, i) => results[i].ok && !used)) {
+    warnings.push('The Team field is not on this project\'s create screen, so some teams were recorded as "Also involves" instead.');
+  }
+
+  // Index every created item (as the app); add "Also involves" teams where the plan says so.
+  const created = [];
+  const cache = await loadTeamCache();
+  await Promise.all(
+    PLAN.map(async (row, i) => {
+      if (!results[i].ok) return;
+      const team = teams[row[1]];
+      const extra = row[4] !== null ? teams[row[4]] : null;
+      const also = [];
+      if (!teamFieldUsed[i]) also.push({ id: team.id, name: team.name });
+      if (extra && extra.id !== team.id) also.push({ id: extra.id, name: extra.name });
+      await indexIssue(results[i].key, { alsoInvolves: also, cache, notify: false });
+      created.push({ key: results[i].key, summary: row[0], teams: [team.name, ...(extra && extra.id !== team.id ? [extra.name] : [])] });
+    })
+  );
+
+  // Expected numbers for JUDGES.md, computed from what we just created.
+  const myTeamIds = new Set(mine);
+  const inMyTeams = PLAN.filter((row, i) => {
+    if (!results[i].ok) return false;
+    const ids = [teams[row[1]].id, ...(row[4] !== null ? [teams[row[4]].id] : [])];
+    return ids.some((id) => myTeamIds.has(id));
+  }).length;
+  const perTeam = teams.map((t, slot) => ({
+    name: t.name,
+    items: PLAN.filter((row, i) => results[i].ok && (row[1] === slot || (row[4] !== null && teams[row[4]].id === t.id && teams[row[1]].id !== t.id))).length,
+  }));
+  const expected = {
+    jql: `teamMember = currentUser() AND labels = ${SAMPLE_LABEL}`,
+    myTeamsCount: inMyTeams,
+    multiTeamJql: `teamCount > 1 AND labels = ${SAMPLE_LABEL}`,
+    multiTeamCount: PLAN.filter((row, i) => results[i].ok && row[4] !== null && teams[row[4]].id !== teams[row[1]].id).length,
+    perTeam,
+    busiest: `${teams[0].members[0].name} (${teams[0].name})`,
+  };
+  await kvs.set('sample:last', { projectKey, created: created.map((c) => c.key), expected, at: new Date().toISOString() });
+  return { created: created.sort((a, b) => a.key.localeCompare(b.key, undefined, { numeric: true })), expected, warnings, teams: teams.map((t) => t.name) };
+}
+
+/** Deletes every sample work item (only ones with our label). */
+export async function removeSample() {
+  const res = await api.asUser().requestJira(route`/rest/api/3/search/jql`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jql: `labels = ${SAMPLE_LABEL}`, maxResults: 100, fields: ['summary'] }),
+  });
+  const data = await res.json();
+  let removed = 0;
+  for (const issue of data.issues || []) {
+    const del = await api.asUser().requestJira(route`/rest/api/3/issue/${issue.key}`, { method: 'DELETE' });
+    if (del.ok) removed += 1;
+  }
+  await kvs.delete('sample:last');
+  return { removed };
+}
