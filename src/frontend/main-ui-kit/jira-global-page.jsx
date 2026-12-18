@@ -1101,10 +1101,8 @@ const App = () => {
 
   return (
     <Stack space="space.300">
-      <Stack space="space.050">
-        <Heading size="large">Teams, Finally</Heading>
-        <Text color="color.text.subtle">Search, notify and balance Jira work by team: the parts Jira's Team field leaves out.</Text>
-      </Stack>
+      {/* Jira already shows the page title from the manifest, so we only add the tagline here. */}
+      <Text color="color.text.subtle">Search, notify and balance Jira work by team: the parts Jira's Team field leaves out.</Text>
 
       {boot.loading ? <Loading label="Syncing your teams from Atlassian Teams…" /> : null}
       {boot.error ? <ErrorPanel title="Couldn't start Teams, Finally" message={boot.error} onRetry={loadBoot} /> : null}
