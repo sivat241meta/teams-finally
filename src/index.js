@@ -28,6 +28,11 @@ const safe = (fn) => async (req) => {
   }
 };
 
+/** Drops the signed-in user's cached Workload numbers after anything that changes them. */
+async function clearPulseCache(req) {
+  await kvs.delete(`pulse:cache:${req.context.accountId}`).catch(() => null);
+}
+
 async function isAdmin() {
   return userHasPermission(api.asUser(), 'ADMINISTER');
 }
@@ -84,6 +89,7 @@ resolver.define(
     // so results are correct without waiting for the 5-minute background sweep.
     const syncedTeams = Object.keys(await loadTeamCache());
     const stats = await sweep({ budget: 60, teams: syncedTeams });
+    await clearPulseCache(req);
     return { ...sync, reindexed: stats.membershipReindexed + stats.backfilled + stats.caughtUp };
   })
 );
@@ -139,6 +145,7 @@ resolver.define(
   safe(async (req) => {
     if (!(await isAdmin())) return { error: 'Only Jira admins can load sample data.' };
     if (!req.payload || !req.payload.projectKey) return { error: 'Pick a project first.' };
+    await clearPulseCache(req);
     return loadSample(req.context.accountId, req.payload.projectKey);
   })
 );
@@ -147,6 +154,7 @@ resolver.define(
   'removeSample',
   safe(async () => {
     if (!(await isAdmin())) return { error: 'Only Jira admins can remove sample data.' };
+    await clearPulseCache(req);
     return removeSample();
   })
 );
@@ -230,6 +238,7 @@ resolver.define(
     const ids = [...new Set(((req.payload && req.payload.teamIds) || []).map(teamIdFromAri))];
     const alsoInvolves = ids.filter((id) => cache[id]).map((id) => ({ id, name: cache[id].name }));
     const result = await indexIssue(key, { alsoInvolves, notify: true, actorAccountId: req.context.accountId, cache });
+    await clearPulseCache(req);
     return { ...(await issueTeamsView(key)), notified: result.notified || 0, notifyChannel: result.notifyChannel || null };
   })
 );
