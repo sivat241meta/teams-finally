@@ -197,6 +197,18 @@ export async function loadSample(accountId, projectKey) {
       const also = [];
       if (!teamFieldUsed[i]) also.push({ id: team.id, name: team.name });
       if (extra && extra.id !== team.id) also.push({ id: extra.id, name: extra.name });
+      // Some projects give new work items a default assignee (often the project lead). The plan wants
+      // some items unassigned, so clear the assignee explicitly (skipped where unassigned work isn't allowed).
+      if (row[2] === null) {
+        await api
+          .asUser()
+          .requestJira(route`/rest/api/3/issue/${results[i].key}/assignee`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ accountId: null }),
+          })
+          .catch(() => null);
+      }
       await indexIssue(results[i].key, { alsoInvolves: also, cache, notify: false });
       created.push({ key: results[i].key, summary: row[0], teams: [team.name, ...(extra && extra.id !== team.id ? [extra.name] : [])] });
     })
