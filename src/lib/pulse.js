@@ -47,18 +47,40 @@ export async function pulseForUser(userClient, accountId, { limit = 8 } = {}) {
   const ordered = [
     ...mine.map((id) => cache[id]).filter(Boolean),
     ...Object.values(cache).filter((t) => !mine.includes(t.id)),
-  ];
+  ].slice(0, 25);
+
+  // Count each team's open work, five teams at a time (fast, but gentle on Jira's search API).
   const results = [];
-  for (const team of ordered) {
-    if (results.length >= limit) break;
-    const workload = await teamWorkload(userClient, team);
-    workload.isMine = mine.includes(team.id);
-    // Only show other teams when they actually have open work.
-    if (workload.isMine || workload.open > 0) results.push(workload);
+  for (let i = 0; i < ordered.length; i += 5) {
+    const batch = await Promise.all(
+      ordered.slice(i, i + 5).map(async (team) => {
+        try {
+          const workload = await teamWorkload(userClient, team);
+          workload.isMine = mine.includes(team.id);
+          return workload;
+        } catch (e) {
+          console.warn(`Workload failed for team ${team.id}: ${e.message}`);
+          return null;
+        }
+      })
+    );
+    results.push(...batch.filter(Boolean));
   }
+
+  // Busy teams first (highest pressure), then the user's quiet teams. Other teams only if they have work.
+  const visible = results
+    .filter((w) => w.isMine || w.open > 0)
+    .sort(
+      (a, b) =>
+        Number(b.open > 0) - Number(a.open > 0) ||
+        b.pressure - a.pressure ||
+        Number(b.isMine) - Number(a.isMine) ||
+        a.name.localeCompare(b.name)
+    )
+    .slice(0, limit);
   const generatedAt = new Date().toISOString();
   await kvs.set(`pulse:last:${accountId}`, generatedAt);
-  return { teams: results, generatedAt };
+  return { teams: visible, generatedAt };
 }
 
 /** Open work for every team the signed-in user belongs to. */

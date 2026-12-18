@@ -1083,11 +1083,25 @@ const App = () => {
   const [version, setVersion] = useState(0);
   const started = useRef(false);
 
-  // bootstrap() also refreshes the team membership cache, so it runs once before anything else.
+  // Background team refresh state: null | 'running' | 'done'.
+  const [bgSync, setBgSync] = useState(null);
+
+  // bootstrap() returns instantly from the cache (it only waits for a sync on the very first visit).
+  // If the cached team list is older than 10 minutes, we refresh it in the background afterwards.
   const loadBoot = useCallback(async () => {
     setBoot({ loading: true, data: null, error: null });
     const res = await callResolver('bootstrap');
-    setBoot({ loading: false, data: res.error ? null : res.data || {}, error: res.error || null });
+    const data = res.error ? null : res.data || {};
+    setBoot({ loading: false, data, error: res.error || null });
+    if (data && data.syncDue) {
+      setBgSync('running');
+      const refreshed = await callResolver('refreshTeamsIfDue');
+      if (!refreshed.error && refreshed.data && !refreshed.data.skipped) {
+        setBoot((b) => ({ ...b, data: { ...(b.data || {}), sync: refreshed.data } }));
+        if ((refreshed.data.changedTeams || []).length) setVersion((v) => v + 1);
+      }
+      setBgSync('done');
+    }
   }, []);
 
   useEffect(() => {
@@ -1104,7 +1118,13 @@ const App = () => {
       {/* Jira already shows the page title from the manifest, so we only add the tagline here. */}
       <Text color="color.text.subtle">Search, notify and balance Jira work by team: the parts Jira's Team field leaves out.</Text>
 
-      {boot.loading ? <Loading label="Syncing your teams from Atlassian Teams…" /> : null}
+      {boot.loading ? <Loading label="Loading your teams… (the first visit reads them from Atlassian Teams and takes about 15 seconds)" /> : null}
+      {bgSync === 'running' ? (
+        <Inline space="space.100" alignBlock="center">
+          <Spinner size="small" label="Refreshing teams" />
+          <Text color="color.text.subtlest">Refreshing team membership in the background…</Text>
+        </Inline>
+      ) : null}
       {boot.error ? <ErrorPanel title="Couldn't start Teams, Finally" message={boot.error} onRetry={loadBoot} /> : null}
 
       {boot.data ? (

@@ -38,12 +38,21 @@ resolver.define(
   'bootstrap',
   safe(async (req) => {
     const accountId = req.context.accountId;
-    let sync;
-    try {
-      sync = await refreshTeams(accountId, { cloudId: req.context.cloudId });
-    } catch (e) {
-      sync = { error: e.message };
+    const lastSync = await kvs.get('sync:last');
+    const knownTeams = (await kvs.get('teams:index')) || [];
+    const firstRun = !lastSync || knownTeams.length === 0;
+    let sync = { skipped: true, lastSync: lastSync || null };
+    // Only the very first visit waits for a team sync; later visits load instantly from the cache
+    // and the page refreshes teams in the background (see refreshTeamsIfDue).
+    if (firstRun) {
+      try {
+        sync = await refreshTeams(accountId, { force: true, cloudId: req.context.cloudId });
+        await sweep({ budget: 40, teams: Object.keys(await loadTeamCache()) });
+      } catch (e) {
+        sync = { error: e.message };
+      }
     }
+    const syncDue = !firstRun && (!lastSync || Date.now() - Date.parse(lastSync) > 10 * 60 * 1000);
     const [admin, settings, teamFieldId, lastSweep, sample] = await Promise.all([
       isAdmin().catch(() => false),
       getSettings(),
@@ -51,7 +60,18 @@ resolver.define(
       kvs.get('sweep:last'),
       kvs.get('sample:last'),
     ]);
-    return { accountId, isAdmin: admin, sync, settings, teamFieldId, lastSweep: lastSweep || null, sample: sample || null };
+    return { accountId, isAdmin: admin, firstRun, syncDue, sync, settings, teamFieldId, lastSweep: lastSweep || null, sample: sample || null };
+  })
+);
+
+/** Background refresh the page triggers after it has rendered (throttled to every 10 minutes). */
+resolver.define(
+  'refreshTeamsIfDue',
+  safe(async (req) => {
+    const sync = await refreshTeams(req.context.accountId, { cloudId: req.context.cloudId });
+    if (sync.skipped) return sync;
+    const stats = await sweep({ budget: 30, teams: sync.changedTeams || [] });
+    return { ...sync, reindexed: stats.membershipReindexed + stats.backfilled + stats.caughtUp };
   })
 );
 
