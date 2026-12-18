@@ -66,6 +66,23 @@ resolver.define(
 );
 
 resolver.define(
+  'listTeams',
+  safe(async (req) => {
+    const cache = await loadTeamCache();
+    const mine = new Set((await kvs.get(`user:${req.context.accountId}:teams`)) || []);
+    return Object.values(cache)
+      .map((t) => ({
+        id: t.id,
+        name: t.name,
+        memberCount: Array.isArray(t.members) ? t.members.length : null,
+        refreshedAt: t.refreshedAt || null,
+        isMine: mine.has(t.id),
+      }))
+      .sort((a, b) => Number(b.isMine) - Number(a.isMine) || a.name.localeCompare(b.name));
+  })
+);
+
+resolver.define(
   'getPulse',
   safe(async (req) => pulseForUser(api.asUser(), req.context.accountId))
 );
