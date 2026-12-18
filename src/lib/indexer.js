@@ -78,7 +78,7 @@ function escapeHtml(text) {
  *  3. catch up on issues updated in the last 10 minutes (covers missed events and app-made edits)
  * Each step is capped so one run stays well inside the function time limit.
  */
-export async function sweep({ budget = 120 } = {}) {
+export async function sweep({ budget = 120, teams = [] } = {}) {
   const app = api.asApp();
   const cache = await loadTeamCache();
   const teamFieldId = await getTeamFieldId(app);
@@ -111,9 +111,18 @@ export async function sweep({ budget = 120 } = {}) {
     }
   };
 
+  // Teams whose membership changed: explicit ones (from a manual sync) plus the shared queue.
   const queue = (await kvs.get('teams:reindex')) || [];
-  for (const teamId of queue) await run(`teamId = ${jqlString(teamId)}`, 'membershipReindexed');
-  await kvs.set('teams:reindex', []);
+  const toProcess = [...new Set([...teams, ...queue])];
+  const processed = [];
+  for (const teamId of toProcess) {
+    if (done.size >= budget) break;
+    await run(`teamId = ${jqlString(teamId)}`, 'membershipReindexed');
+    processed.push(teamId);
+  }
+  // Remove only what we processed: another sync may have queued more teams in the meantime.
+  const latest = (await kvs.get('teams:reindex')) || [];
+  await kvs.set('teams:reindex', latest.filter((id) => !processed.includes(id)));
 
   if (teamFieldId) {
     const teamRef = jqlFieldRef(teamFieldId);

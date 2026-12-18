@@ -59,8 +59,10 @@ resolver.define(
   'syncTeams',
   safe(async (req) => {
     const sync = await refreshTeams(req.context.accountId, { force: true, cloudId: req.context.cloudId });
-    // Index a first batch straight away so the demo works without waiting for the 5-minute sweep.
-    const stats = await sweep({ budget: 40 });
+    // A manual sync rebuilds the index straight away (up to 60 work items) for every synced team,
+    // so results are correct without waiting for the 5-minute background sweep.
+    const syncedTeams = Object.keys(await loadTeamCache());
+    const stats = await sweep({ budget: 60, teams: syncedTeams });
     return { ...sync, reindexed: stats.membershipReindexed + stats.backfilled + stats.caughtUp };
   })
 );
