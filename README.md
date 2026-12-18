@@ -1,6 +1,6 @@
 # Teams, Finally
 
-A Forge app that makes Atlassian Teams work everywhere in Jira: search, more than one team per work item, team notifications, team workload and AI answers.
+A Forge app that makes Atlassian Teams work everywhere in Jira: search, more than one team per work item, team notifications, team workload with one-click rebalancing, and AI answers.
 Atlassian added Teams to Jira; Teams, Finally lets Jira answer "what is my team working on?"
 
 Forge app · Jira · Teamwork Graph · Rovo agent · Atlassian MCP · Codegeist 2026 entry (Apps for Business Teams)
@@ -34,15 +34,18 @@ The need is real enough that Atlassian's own demo site carries three separate "T
 
 - **Search by team in plain JQL.** Five new JQL fields: `teamMember`, `teamName`, `teamId`, `teamCount`, `teamSort`. They work anywhere Jira takes JQL: filters, filter-based dashboard gadgets, board quick filters, automation conditions.
 - **More than one team per work item.** The **Teams** panel on a work item shows Jira's own Team field and adds an **"Also involves"** picker for extra teams.
+- **Who should take this?** The same panel ranks the members of the work item's teams by how much open work they already have in Jira. The first is marked **Best fit**, and each row has an **Assign** button. Bots are left out.
 - **Team notifications.** When a team is added to a work item, in the Teams panel or in Jira's own Team field, every member of that team is notified once. Jira emails them through its notify API. If the site's outgoing email is off, the app posts a comment that @mentions them instead, so they get Jira's in-app (bell) notification. The person who made the change and bot accounts are never notified. Admins can turn this off.
 - **Workload tab.** For each team: open, overdue and unassigned work, work assigned to people outside the team, load per person, and a rebalance hint when one person carries too much. Bot accounts are left out of the per-person numbers.
+- **One-click rebalance.** On a team with a rebalance hint, **Rebalance…** opens a dialog with the suggested moves, each with a checkbox, and a "Person / Open now / After moving" table. **Move N items** reassigns the ticked items as you, so Jira checks your Assign permission.
+- **Dashboard gadget.** "Team workload (Teams, Finally)" puts a team table (open, overdue, unassigned, pressure) and an open-items-per-team chart on any Jira dashboard.
 - **My teams' work tab.** Every open work item for every team you belong to, in one list.
-- **Rovo agent and MCP tools.** Ask "Which of my teams is overloaded this week?" in Rovo chat. The same four tools are available to custom agents in Rovo Studio and over MCP. The answers use the same code as the Workload tab, so the numbers match.
+- **Rovo agent and MCP tools.** Ask "Which of my teams is overloaded this week?", "How do we rebalance the Legal team?" or "Who should take PROC-123?" in Rovo chat. The agent shows a rebalance plan and moves the items only after you say yes. Six read-only tools are also available to custom agents in Rovo Studio and over MCP. The answers use the same code as the Workload tab, so the numbers match.
 - **Sample data in one click.** Jira admins can load 15 sample work items across three real teams, then check every feature against exact expected counts, and remove them again.
 
 A real answer from the Rovo agent on our test site, to "Which of my teams is overloaded this week?":
 
-> The Legal team is the most overloaded with a pressure score of 53. They have 10 open items and 2 overdue items. Cassi Owens is the busiest person with 4 items. There is a suggestion to move about 2 items from Cassi Owens to you.
+> The Legal team is the most overloaded with a pressure score of 80. They have 10 open items and 2 overdue items. Cassi Owens is the busiest person with 4 items. There is a suggestion to move about 2 items from Cassi Owens to you.
 
 ## How it works
 
@@ -65,7 +68,8 @@ A real answer from the Rovo agent on our test site, to "Which of my teams is ove
   JQL:  teamMember = currentUser()   teamName = "Legal"   teamCount > 1   ORDER BY teamSort
         |
         +--> filters, boards, dashboards, automation (anything that takes JQL)
-        +--> Workload and My teams' work tabs (global page, runs as the viewer)
+        +--> Workload and My teams' work tabs, dashboard gadget (run as the viewer)
+        +--> Rebalance... and "Who should take this?" --> reassign as the viewer
         +--> Rovo agent, Rovo Studio tools and MCP (same functions, same numbers)
         +--> team added --> Jira notify API emails the members
                             (email off on the site? --> comment that @mentions them)
@@ -124,14 +128,15 @@ Use the team name exactly as it appears in Atlassian Teams. The Setup tab has th
 
 | Module | Name in Jira | What it does |
 |---|---|---|
-| `jira:globalPage` | Apps → **Teams, Finally** | Tabs: **Workload**, **My teams' work**, **Setup** |
-| `jira:issuePanel` | **Teams** | Primary team (Jira's Team field), "Also involves" picker, members of every team on the work item |
+| `jira:globalPage` | Apps → **Teams, Finally** | Tabs: **Workload** (with **Rebalance…**), **My teams' work**, **Setup** |
+| `jira:issuePanel` | **Teams** | Primary team (Jira's Team field), "Also involves" picker, members of every team on the work item, "Who should take this?" with Assign buttons |
+| `jira:dashboardGadget` | **Team workload (Teams, Finally)** | Team table (open, overdue, unassigned, pressure) and an open-items-per-team chart, with a Refresh button |
 | `jira:entityProperty` | `teamsFinally` | Tells Jira to index the property and adds the five JQL fields |
 | `trigger` | work item created / updated | Indexes new work items and re-indexes when the Team field changes; notifies the added team. `ignoreSelf` skips events caused by the app itself |
 | `scheduledTrigger` | every 5 minutes | Sweep: re-index teams whose members changed, back-fill work items with a Team but no index, catch up on the last 10 minutes of updates |
 | `rovo:agent` | **Teams, Finally** | Rovo chat agent for team questions; it always calls an action for numbers and never estimates |
-| `action` (4) | get-team-workload, list-my-teams-work, find-overloaded-teams, get-team-members | The agent's tools |
-| `rovo:mcp` | **Teams Finally** | The same four tools, listed in Rovo Studio → Tools → Connected apps, and for MCP clients |
+| `action` (7) | get-team-workload, list-my-teams-work, find-overloaded-teams, get-team-members, suggest-rebalance, suggest-assignee (all GET), apply-rebalance (UPDATE) | The agent's tools. The agent calls apply-rebalance only after it has shown the moves and you have said yes |
+| `rovo:mcp` | **Teams Finally** | Six tools: the four read tools plus suggest-rebalance and suggest-assignee, listed in Rovo Studio → Tools → Connected apps, and for MCP clients. The write action is not exposed over MCP |
 | `app.rovo` | tag `teams` | Rovo metadata for the agent and tools |
 | `function` | | Backend handlers for the above |
 
@@ -142,13 +147,15 @@ Storage is Forge Key-Value Store. The app makes no calls outside Atlassian (no e
 | Scope | Why the app needs it |
 |---|---|
 | `read:jira-work` | To read work items, Jira's Team field and JQL search results for indexing, the Workload tab and Rovo answers. |
-| `write:jira-work` | To save the `teamsFinally` property on work items, create and remove sample work items, and send team notifications through Jira. |
+| `write:jira-work` | To save the `teamsFinally` property on work items, create and remove sample work items, send team notifications through Jira, and reassign work items when you rebalance or click Assign. |
 | `read:jira-user` | To show people's names on the Workload tab and in the Teams panel. |
 | `storage:app` | To keep the team membership cache and settings in Forge storage. |
 | `read:graph:user:atlassian` | To ask Teamwork Graph which teams a person belongs to. |
 | `read:graph:team:atlassian` | To read each team's name and member list from Teamwork Graph. |
 
 The two Teamwork Graph scopes must be approved by an **org admin** at install. If they are not, Teamwork Graph returns no teams.
+
+Rebalancing, Assign and the dashboard gadget added no new scopes, so updating the app needs no new approval.
 
 ## Data handling
 
@@ -165,6 +172,7 @@ In detail (the full policy is in [PRIVACY.md](PRIVACY.md)):
 - No emails, no work item text and no comments are stored by the app.
 - The Workload and My teams' work tabs, the Rovo agent and the MCP tools search as the signed-in user, so people see only work items they are already allowed to see.
 - Team notifications go through Jira, which delivers only to people who can see the work item.
+- Rebalance and Assign change only the Assignee field, and they run as the signed-in user, so Jira's own Assign permission applies.
 - Uninstalling the app removes its Forge storage. Issue properties stay on work items until deleted.
 
 ## Install and first run
@@ -187,7 +195,7 @@ forge install -e production --site <your-site>.atlassian.net --product jira
 
 ### Tests
 
-The pure logic (index document, workload numbers, rebalance hint, JQL escaping, team lookup) lives in `src/lib/logic.js` and has 60 unit tests, all passing:
+The pure logic (index document, workload numbers, rebalance hint and planner, assignee ranking, JQL escaping, team lookup) lives in `src/lib/logic.js` and has 65 unit tests, all passing:
 
 ```sh
 node --test 'tests/*.test.mjs'    # Node 22 or later
@@ -201,6 +209,8 @@ node --test 'tests/*.test.mjs'    # Node 22 or later
 - **Short delays.** A change shows up in JQL after the trigger runs and Jira re-indexes, usually a few seconds. The 5-minute sweep catches anything missed.
 - **Notifications.** Up to 50 members per notification, and only people who can see the work item. When email is off, the fallback is a comment, which is internal only in service-management projects.
 - **The Workload tab** shows up to 8 teams and up to 200 open work items per team.
+- **Rebalance** plans up to 6 moves at a time, and only between members of the same team. It moves one item at a time from the busiest person to the least busy until everyone is within one item. Items not yet in progress with the latest due date go first.
+- **"Who should take this?"** counts open work you can see in Jira. Work in projects you cannot see is not counted.
 - **Built-in Jira features still use the Team field.** Gadget column sorting and board swimlanes "by Team" are Atlassian's to fix. Teams, Finally covers them with JQL (`ORDER BY teamSort`, quick filters, query swimlanes).
 - **Sample data** works best in a Jira software or business project. Service-management projects can auto-assign new requests, so some "unassigned" sample items may get an assignee. The Workload tab always shows the real numbers.
 
