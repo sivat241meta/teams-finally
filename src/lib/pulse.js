@@ -3,7 +3,7 @@
  * Always called with the signed-in user's client so people only see issues they are allowed to see.
  */
 import { kvs } from '@forge/kvs';
-import { computeWorkload, jqlString, findTeamByName } from './logic';
+import { computeWorkload, jqlString, findTeamByName, isBotLike } from './logic';
 import { searchIssues } from './jira';
 import { loadTeamCache, cachedUserTeamIds } from './teams';
 
@@ -17,7 +17,8 @@ function todayIso() {
 export async function teamWorkload(userClient, team) {
   const jql = `teamId = ${jqlString(team.id)} AND statusCategory != Done ORDER BY duedate ASC, updated DESC`;
   const issues = await searchIssues(userClient, jql, ISSUE_FIELDS, 200);
-  const stats = computeWorkload(issues, team.members || [], todayIso());
+  const people = (team.members || []).filter((m) => !isBotLike(m));
+  const stats = computeWorkload(issues, people, todayIso());
   return {
     id: team.id,
     name: team.name,

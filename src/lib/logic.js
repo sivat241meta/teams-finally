@@ -157,3 +157,8 @@ export function findTeamByName(teamCache, name) {
   const norm = (t) => String(t.name).trim().toLowerCase();
   return teams.find((t) => norm(t) === wanted) || teams.find((t) => norm(t).includes(wanted)) || null;
 }
+
+/** Accounts that look like bots or integrations: never assigned sample work, never suggested for rebalancing. */
+export function isBotLike(member) {
+  return /(^|[\s_-])bot($|[\s_-])|^config-|automation|integration/i.test(String((member && member.name) || ''));
+}

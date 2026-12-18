@@ -10,6 +10,7 @@ import { kvs } from '@forge/kvs';
 import { getTeamFieldId } from './jira';
 import { indexIssue } from './indexer';
 import { loadTeamCache, cachedUserTeamIds } from './teams';
+import { isBotLike } from './logic';
 
 export const SAMPLE_LABEL = 'teams-finally-sample';
 
@@ -46,14 +47,47 @@ export async function listProjects() {
   return (data.values || []).map((p) => ({ key: p.key, name: p.name, type: p.projectTypeKey }));
 }
 
-/** Picks three teams that have known members, preferring the signed-in user's teams. */
+/**
+ * Picks three teams for the demo, preferring teams that make the story clear:
+ *  - the signed-in user's own teams first,
+ *  - at least 2 real (non-bot) people, ideally 3-8,
+ *  - a name no other team uses (so `teamName = "..."` counts are exact),
+ *  - clearly different people from the teams already picked.
+ */
 async function pickTeams(accountId) {
   const cache = await loadTeamCache();
   const mine = await cachedUserTeamIds(accountId);
-  const withMembers = (t) => t && Array.isArray(t.members) && t.members.length >= 2;
-  const ordered = [...mine.map((id) => cache[id]), ...Object.values(cache)].filter(withMembers);
-  const unique = [...new Map(ordered.map((t) => [t.id, t])).values()];
-  return { teams: unique.slice(0, 3), mine };
+  const nameCount = {};
+  Object.values(cache).forEach((t) => {
+    const key = String(t.name || '').toLowerCase();
+    nameCount[key] = (nameCount[key] || 0) + 1;
+  });
+  const people = (t) => (Array.isArray(t.members) ? t.members.filter((m) => !isBotLike(m)) : []);
+  const candidates = Object.values(cache)
+    .filter((t) => t && t.name && people(t).length >= 2 && nameCount[String(t.name).toLowerCase()] === 1)
+    .map((t) => ({ ...t, members: people(t) }))
+    .sort((a, b) => {
+      const mineDiff = Number(mine.includes(b.id)) - Number(mine.includes(a.id));
+      if (mineDiff) return mineDiff;
+      const fit = (t) => (t.members.length >= 3 && t.members.length <= 8 ? 0 : 1);
+      return fit(a) - fit(b) || a.members.length - b.members.length || a.name.localeCompare(b.name);
+    });
+  const overlap = (a, b) => {
+    const setA = new Set(a.members.map((m) => m.accountId));
+    const shared = b.members.filter((m) => setA.has(m.accountId)).length;
+    return shared / Math.min(a.members.length, b.members.length);
+  };
+  const picked = [];
+  for (const team of candidates) {
+    if (picked.length === 3) break;
+    if (picked.every((p) => overlap(p, team) < 0.6)) picked.push(team);
+  }
+  // Fall back to any remaining candidates if the site has few distinct teams.
+  for (const team of candidates) {
+    if (picked.length === 3) break;
+    if (!picked.includes(team)) picked.push(team);
+  }
+  return { teams: picked, mine };
 }
 
 async function issueTypeFor(projectKey) {
