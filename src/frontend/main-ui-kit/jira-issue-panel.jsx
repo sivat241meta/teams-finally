@@ -2,7 +2,8 @@
  * Teams, Finally: "Teams" panel on every work item.
  *
  * Shows the primary team (Jira's own Team field), lets people add more teams under
- * "Also involves", and lists the members of every team on the work item.
+ * "Also involves", lists the members of every team on the work item, and suggests who should
+ * take the work (team members with the fewest open items first).
  *
  * UI Kit note: only components exported by @forge/react can be rendered (no <div>, <span>, etc.).
  * The resolver reads the work item key from the panel's context, so no payload is needed to load.
@@ -10,7 +11,6 @@
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import ForgeReconciler, {
-  Badge,
   Box,
   Button,
   HelperMessage,
@@ -38,9 +38,19 @@ const teamBlockStyle = xcss({
   borderColor: 'color.border',
   borderStyle: 'solid',
   borderWidth: 'border.width',
-  borderRadius: 'radius.medium',
+  borderRadius: 'radius.small', // owner's design note: sharp corners (4px max)
   padding: 'space.150',
 });
+
+// One person in "Who should take this?": a thin divider above each row.
+const suggestionRowStyle = xcss({
+  borderTopColor: 'color.border',
+  borderTopStyle: 'solid',
+  borderTopWidth: 'border.width',
+  paddingBlock: 'space.100',
+});
+
+const MAX_SUGGESTIONS = 5;
 
 /** Always returns an array, so `.map` never crashes on missing data. */
 const arr = (value) => (Array.isArray(value) ? value : []);
@@ -108,7 +118,11 @@ const TeamMembers = ({ team, isPrimary }) => {
         <Inline space="space.100" alignBlock="center" shouldWrap>
           <Text weight="semibold">{team.name || 'Unnamed team'}</Text>
           <Lozenge appearance={isPrimary ? 'inprogress' : 'default'}>{isPrimary ? 'Team' : 'Also involves'}</Lozenge>
-          {team.membersKnown ? <Badge>{members.length}</Badge> : null}
+          {team.membersKnown ? (
+            <Text size="small" color="color.text.subtle">
+              {plural(members.length, 'member')}
+            </Text>
+          ) : null}
         </Inline>
         {!team.membersKnown ? (
           <Text size="small" color="color.text.subtlest">
@@ -131,6 +145,81 @@ const TeamMembers = ({ team, isPrimary }) => {
   );
 };
 
+/**
+ * "Who should take this?": members of this work item's teams, fewest open items first.
+ * The first person is the best fit unless they already own the work item.
+ */
+const AssigneeSuggestions = ({ state, assigning, assignedName, assignError, onAssign, onRetry }) => {
+  const data = state.data || {};
+  const suggestions = arr(data.suggestions)
+    .filter((p) => p && p.accountId)
+    .slice(0, MAX_SUGGESTIONS);
+  const canAssign = Boolean(data.canAssign);
+
+  let body;
+  if (state.loading && !state.data) {
+    body = (
+      <Inline space="space.100" alignBlock="center">
+        <Spinner size="small" label="Checking who has room" />
+        <Text color="color.text.subtle">Checking who has room…</Text>
+      </Inline>
+    );
+  } else if (state.error) {
+    body = <ErrorPanel title="Couldn't suggest an assignee" message={state.error} onRetry={onRetry} />;
+  } else if (!suggestions.length) {
+    body = <Text color="color.text.subtlest">Add a team to this work item to get suggestions.</Text>;
+  } else {
+    body = (
+      <Stack space="space.0">
+        {suggestions.map((person, index) => {
+          const isBest = index === 0 && !person.isCurrent;
+          const teams = arr(person.teams).filter(Boolean);
+          const open = Number(person.open) || 0;
+          return (
+            <Box key={person.accountId} xcss={suggestionRowStyle}>
+              <Inline spread="space-between" alignBlock="center" space="space.100">
+                <Stack space="space.050">
+                  <Inline space="space.100" alignBlock="center" shouldWrap>
+                    <User accountId={person.accountId} />
+                    {isBest ? <Lozenge appearance="success">Best fit</Lozenge> : null}
+                    {person.isCurrent ? <Lozenge appearance="default">Current</Lozenge> : null}
+                  </Inline>
+                  <Text size="small" color="color.text.subtle">
+                    {`${open} open${teams.length ? ` · ${teams.join(', ')}` : ''}`}
+                  </Text>
+                </Stack>
+                <LoadingButton
+                  spacing="compact"
+                  isLoading={assigning === person.accountId}
+                  isDisabled={Boolean(person.isCurrent) || !canAssign || Boolean(assigning && assigning !== person.accountId)}
+                  onClick={() => onAssign(person)}
+                >
+                  Assign
+                </LoadingButton>
+              </Inline>
+            </Box>
+          );
+        })}
+      </Stack>
+    );
+  }
+
+  return (
+    <Stack space="space.100">
+      <Stack space="space.025">
+        <Caption>Who should take this?</Caption>
+        <Text size="small" color="color.text.subtlest">
+          People on this work item's teams, fewest open work items first.
+        </Text>
+      </Stack>
+      {body}
+      {suggestions.length && !canAssign ? <HelperMessage>You need permission to assign this work item.</HelperMessage> : null}
+      {assignedName ? <ValidMessage>{`Assigned to ${assignedName}.`}</ValidMessage> : null}
+      {assignError ? <ErrorPanel title="Couldn't assign" message={assignError} /> : null}
+    </Stack>
+  );
+};
+
 // ---------------------------------------------------------------- panel
 
 const App = () => {
@@ -140,7 +229,33 @@ const App = () => {
   const [saveError, setSaveError] = useState(null);
   const [notified, setNotified] = useState(null); // set after a successful save
   const [notifyChannel, setNotifyChannel] = useState(null); // 'email' | 'mention' | null
+  // "Who should take this?" (loaded after the main panel data)
+  const [suggestion, setSuggestion] = useState({ loading: false, data: null, error: null });
+  const [assigning, setAssigning] = useState(null); // accountId being assigned right now
+  const [assignedName, setAssignedName] = useState(null);
+  const [assignError, setAssignError] = useState(null);
   const started = useRef(false);
+
+  const loadSuggestion = useCallback(async () => {
+    setSuggestion((s) => ({ ...s, loading: true, error: null }));
+    const res = await callResolver('getAssigneeSuggestion');
+    setSuggestion((s) => ({ loading: false, data: res.error ? s.data : res.data || {}, error: res.error || null }));
+  }, []);
+
+  const assign = async (person) => {
+    setAssigning(person.accountId);
+    setAssignError(null);
+    setAssignedName(null);
+    const res = await callResolver('assignSuggested', { accountId: person.accountId });
+    setAssigning(null);
+    if (res.error) {
+      setAssignError(res.error);
+      return;
+    }
+    // The resolver answers with the refreshed suggestion list.
+    setSuggestion({ loading: false, data: res.data || {}, error: null });
+    setAssignedName(person.name || 'the selected person');
+  };
 
   /** Puts fresh data on screen and resets the picker to what is saved. */
   const applyData = (data) => {
@@ -156,7 +271,8 @@ const App = () => {
       return;
     }
     applyData(res.data || {});
-  }, []);
+    loadSuggestion(); // second request, so the teams show up without waiting for it
+  }, [loadSuggestion]);
 
   useEffect(() => {
     if (started.current) return;
@@ -178,6 +294,9 @@ const App = () => {
     applyData(data);
     setNotified(Number(data.notified) || 0);
     setNotifyChannel(data.notifyChannel || null);
+    // New teams mean new candidates.
+    setAssignedName(null);
+    loadSuggestion();
   };
 
   // ---- loading / error states
@@ -288,6 +407,15 @@ const App = () => {
           <Text color="color.text.subtlest">No teams on this work item yet. Set the Team field or add teams under Also involves.</Text>
         )}
       </Stack>
+
+      <AssigneeSuggestions
+        state={suggestion}
+        assigning={assigning}
+        assignedName={assignedName}
+        assignError={assignError}
+        onAssign={assign}
+        onRetry={loadSuggestion}
+      />
 
       {/* Searches that plain Jira can't run */}
       <Inline space="space.200" shouldWrap>

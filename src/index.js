@@ -152,7 +152,7 @@ resolver.define(
 
 resolver.define(
   'removeSample',
-  safe(async () => {
+  safe(async (req) => {
     if (!(await isAdmin())) return { error: 'Only Jira admins can remove sample data.' };
     await clearPulseCache(req);
     return removeSample();

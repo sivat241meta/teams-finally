@@ -12,9 +12,9 @@
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import ForgeReconciler, {
-  Badge,
   Box,
   Button,
+  Checkbox,
   Code,
   DynamicTable,
   EmptyState,
@@ -51,26 +51,38 @@ import ForgeReconciler, {
 import { invoke } from '@forge/bridge';
 
 // ---------------------------------------------------------------- styles (design tokens only)
+// Design note: sharp corners everywhere (radius.small = 4px max), no pill-shaped boxes.
 
 const cardStyle = xcss({
   backgroundColor: 'elevation.surface.raised',
   borderColor: 'color.border',
   borderStyle: 'solid',
   borderWidth: 'border.width',
-  borderRadius: 'radius.large',
+  borderRadius: 'radius.small',
   padding: 'space.300',
 });
 
 const tabBodyStyle = xcss({ paddingTop: 'space.300' });
 
 // Stat tiles get a soft background that hints at their meaning (red = overdue, yellow = unassigned).
-const tileBase = { borderRadius: 'radius.medium', padding: 'space.150', minWidth: '128px' };
+const tileBase = { borderRadius: 'radius.small', padding: 'space.150', minWidth: '128px' };
 const tileStyles = {
   neutral: xcss({ ...tileBase, backgroundColor: 'color.background.neutral' }),
   danger: xcss({ ...tileBase, backgroundColor: 'color.background.danger' }),
   warning: xcss({ ...tileBase, backgroundColor: 'color.background.warning' }),
   success: xcss({ ...tileBase, backgroundColor: 'color.background.success' }),
 };
+
+// One suggested move in the Rebalance dialog: a thin divider above each row.
+const moveRowStyle = xcss({
+  borderTopColor: 'color.border',
+  borderTopStyle: 'solid',
+  borderTopWidth: 'border.width',
+  paddingBlock: 'space.150',
+});
+
+// Lines the move details up under the checkbox label.
+const moveDetailStyle = xcss({ paddingInlineStart: 'space.300', paddingTop: 'space.050' });
 
 // ---------------------------------------------------------------- small helpers
 
@@ -253,6 +265,17 @@ const Fact = ({ label, children }) => (
   </Stack>
 );
 
+/** A number in a table cell; red or yellow (and bold) only when it is above zero. */
+const Count = ({ value, tone }) => {
+  const n = Number(value) || 0;
+  const color = n > 0 && tone === 'danger' ? 'color.text.danger' : n > 0 && tone === 'warning' ? 'color.text.warning' : 'color.text';
+  return (
+    <Text color={color} weight={n > 0 && tone ? 'bold' : 'regular'}>
+      {String(n)}
+    </Text>
+  );
+};
+
 const PressureLozenge = ({ score }) => {
   const level = pressureLevel(score);
   return level ? <Lozenge appearance={level.appearance}>{level.label}</Lozenge> : null;
@@ -294,9 +317,9 @@ const TeamsOverview = ({ teams }) => {
           </Inline>
         ),
       },
-      { key: Number(t.open) || 0, content: <Badge>{Number(t.open) || 0}</Badge> },
-      { key: Number(t.overdue) || 0, content: <Badge appearance={t.overdue > 0 ? 'important' : 'default'}>{Number(t.overdue) || 0}</Badge> },
-      { key: Number(t.unassigned) || 0, content: <Badge appearance={t.unassigned > 0 ? 'warning' : 'default'}>{Number(t.unassigned) || 0}</Badge> },
+      { key: Number(t.open) || 0, content: <Count value={t.open} /> },
+      { key: Number(t.overdue) || 0, content: <Count value={t.overdue} tone="danger" /> },
+      { key: Number(t.unassigned) || 0, content: <Count value={t.unassigned} tone="warning" /> },
       { key: Number(t.pressure) || 0, content: <PressureLozenge score={t.pressure} /> },
     ],
   }));
@@ -366,8 +389,230 @@ const NextDue = ({ items }) => {
   );
 };
 
+/** A person as an avatar + name when we have their account id, otherwise just the name. */
+const Person = ({ person }) =>
+  person && person.accountId ? <User accountId={person.accountId} /> : <Text>{(person && person.name) || 'Unassigned'}</Text>;
+
+/** "+2" / "−2" / "" for the before → after table. */
+const signed = (n) => (n > 0 ? `+${n}` : n < 0 ? `−${Math.abs(n)}` : '');
+
+/**
+ * Before → after open items per person. "After" is worked out live from the moves that are
+ * still ticked, so the table always matches what the button will do.
+ */
+const BeforeAfter = ({ before, moves, checked }) => {
+  const people = arr(before).filter((p) => p && p.accountId);
+  if (!people.length) return null;
+  const delta = {};
+  moves.forEach((m) => {
+    if (!checked[m.key]) return;
+    if (m.from && m.from.accountId) delta[m.from.accountId] = (delta[m.from.accountId] || 0) - 1;
+    if (m.to && m.to.accountId) delta[m.to.accountId] = (delta[m.to.accountId] || 0) + 1;
+  });
+  const head = {
+    cells: [
+      { key: 'person', content: 'Person' },
+      { key: 'before', content: 'Open now' },
+      { key: 'after', content: 'After moving' },
+    ],
+  };
+  const rows = people.map((p) => {
+    const before = Number(p.open) || 0;
+    const change = delta[p.accountId] || 0;
+    return {
+      key: `ba-${p.accountId}`,
+      cells: [
+        { key: p.name || '', content: <Text>{p.name || 'Unknown'}</Text> },
+        { key: before, content: <Text>{String(before)}</Text> },
+        {
+          key: before + change,
+          content: (
+            <Inline space="space.075" alignBlock="center">
+              <Text weight={change ? 'bold' : 'regular'}>{String(before + change)}</Text>
+              {change ? (
+                <Text size="small" color={change < 0 ? 'color.text.success' : 'color.text.subtle'}>
+                  {`(${signed(change)})`}
+                </Text>
+              ) : null}
+            </Inline>
+          ),
+        },
+      ],
+    };
+  });
+  return (
+    <Stack space="space.100">
+      <Text weight="semibold">Open items per person</Text>
+      <DynamicTable head={head} rows={rows} label="Open items before and after rebalancing" />
+    </Stack>
+  );
+};
+
+/** One suggested move: checkbox with the summary, then key, due date and from → to. */
+const MoveRow = ({ move, isChecked, onToggle, isDisabled }) => (
+  <Box xcss={moveRowStyle}>
+    <Checkbox
+      id={`move-${move.key}`}
+      name="moves"
+      value={move.key}
+      label={move.summary || move.key}
+      isChecked={isChecked}
+      isDisabled={isDisabled}
+      onChange={onToggle}
+    />
+    <Box xcss={moveDetailStyle}>
+      <Inline space="space.100" alignBlock="center" shouldWrap>
+        <Text size="small">
+          <Link href={`/browse/${move.key}`}>{move.key}</Link>
+        </Text>
+        {move.duedate ? (
+          <Text size="small" color="color.text.subtle">
+            {`due ${formatDay(move.duedate)}`}
+          </Text>
+        ) : null}
+        {isOverdue(move.duedate) ? <Lozenge appearance="removed">Overdue</Lozenge> : null}
+        <Person person={move.from} />
+        <Text color="color.text.subtle">→</Text>
+        <Person person={move.to} />
+      </Inline>
+    </Box>
+  </Box>
+);
+
+/**
+ * "Rebalance <team>" dialog. Loads a suggested plan from the server, lets the user untick moves,
+ * then applies only the ticked ones. The server re-checks the plan before assigning anything.
+ */
+const RebalanceModal = ({ team, onClose, onApplied }) => {
+  const [plan, setPlan] = useState({ loading: true, data: null, error: null });
+  const [checked, setChecked] = useState({}); // work item key -> ticked?
+  const [applying, setApplying] = useState(false);
+  const [applyError, setApplyError] = useState(null);
+  const started = useRef(false);
+
+  const loadPlan = useCallback(async () => {
+    setPlan({ loading: true, data: null, error: null });
+    const res = await callResolver('getRebalancePlan', { teamId: team.id });
+    if (res.error) {
+      setPlan({ loading: false, data: null, error: res.error });
+      return;
+    }
+    const data = res.data || {};
+    setPlan({ loading: false, data, error: null });
+    // Every suggested move starts ticked.
+    const initial = {};
+    arr(data.moves).forEach((m) => {
+      if (m && m.key) initial[m.key] = true;
+    });
+    setChecked(initial);
+  }, [team.id]);
+
+  useEffect(() => {
+    if (started.current) return;
+    started.current = true;
+    loadPlan();
+  }, [loadPlan]);
+
+  const moves = arr(plan.data && plan.data.moves).filter((m) => m && m.key);
+  const keys = moves.filter((m) => checked[m.key]).map((m) => m.key);
+  const teamName = (plan.data && plan.data.teamName) || team.name || 'team';
+
+  const apply = async () => {
+    setApplying(true);
+    setApplyError(null);
+    const res = await callResolver('applyRebalance', { teamId: team.id, keys });
+    setApplying(false);
+    if (res.error) {
+      setApplyError(res.error);
+      return;
+    }
+    onApplied(res.data || {});
+  };
+
+  let body;
+  if (plan.loading) {
+    body = <Loading label="Working out a fair plan…" />;
+  } else if (plan.error) {
+    body = <ErrorPanel title="Couldn't build a plan" message={plan.error} onRetry={loadPlan} />;
+  } else if (!moves.length) {
+    body = <Text>This team is already balanced.</Text>;
+  } else {
+    body = (
+      <Stack space="space.300">
+        <Text color="color.text.subtle">
+          {`We suggest moving ${plural(moves.length, 'work item')} from the busiest people to those with the most room. Untick anything that should stay where it is. Only the assignee changes.`}
+        </Text>
+        <Stack space="space.0">
+          {moves.map((m) => (
+            <MoveRow
+              key={m.key}
+              move={m}
+              isChecked={Boolean(checked[m.key])}
+              isDisabled={applying}
+              onToggle={() => setChecked((c) => ({ ...c, [m.key]: !c[m.key] }))}
+            />
+          ))}
+        </Stack>
+        <BeforeAfter before={plan.data && plan.data.before} moves={moves} checked={checked} />
+      </Stack>
+    );
+  }
+
+  return (
+    <Modal onClose={() => (applying ? null : onClose())} width="large">
+      <ModalHeader>
+        <ModalTitle>{`Rebalance ${teamName}`}</ModalTitle>
+      </ModalHeader>
+      <ModalBody>
+        <Stack space="space.200">
+          {body}
+          {applyError ? <ErrorPanel title="Couldn't move the work items" message={applyError} onRetry={apply} /> : null}
+        </Stack>
+      </ModalBody>
+      <ModalFooter>
+        <Button appearance="subtle" isDisabled={applying} onClick={onClose}>
+          {moves.length ? 'Cancel' : 'Close'}
+        </Button>
+        {moves.length ? (
+          <LoadingButton appearance="primary" isLoading={applying} isDisabled={!keys.length} onClick={apply}>
+            {`Move ${plural(keys.length, 'item')}`}
+          </LoadingButton>
+        ) : null}
+      </ModalFooter>
+    </Modal>
+  );
+};
+
+/** Outcome of a rebalance, shown on the team card after the dialog closes. */
+const RebalanceResult = ({ result }) => {
+  const applied = arr(result && result.applied);
+  const failed = arr(result && result.failed);
+  return (
+    <Stack space="space.100">
+      {applied.length ? <ValidMessage>{`Moved ${plural(applied.length, 'item')}.`}</ValidMessage> : null}
+      {!applied.length && !failed.length ? <Text color="color.text.subtle">Nothing was moved.</Text> : null}
+      {failed.length ? (
+        <SectionMessage appearance="warning" title={`${plural(failed.length, 'item')} couldn't be moved`}>
+          <List type="unordered">
+            {failed.map((f, i) => (
+              <ListItem key={`failed-${f.key || i}`}>
+                <Text>
+                  {f.key ? <Link href={`/browse/${f.key}`}>{f.key}</Link> : 'Work item'}
+                  {`: ${f.error || 'Jira refused the change.'}`}
+                </Text>
+              </ListItem>
+            ))}
+          </List>
+        </SectionMessage>
+      ) : null}
+    </Stack>
+  );
+};
+
 /** Card with everything we know about one team's workload. */
-const TeamCard = ({ team }) => {
+const TeamCard = ({ team, onRebalanced }) => {
+  const [planOpen, setPlanOpen] = useState(false);
+  const [moved, setMoved] = useState(null); // result of applyRebalance, shown under the hint
   const people = arr(team.people);
   const memberCount = Number(team.memberCount) || people.length;
   const overdue = Number(team.overdue) || 0;
@@ -429,17 +674,47 @@ const TeamCard = ({ team }) => {
               <Text>
                 {`${hint.from.name} has ${plural(Number(hint.from.open) || 0, 'open item')}, ${hint.to.name} has ${Number(hint.to.open) || 0}. Moving ${Number(hint.move) || 1} would even it out.`}
               </Text>
-              {team.jql && hint.from.accountId ? (
-                <Text>
-                  <Link href={jqlUrl(personJql(team.jql, hint.from.accountId))}>{`Review ${hint.from.name}'s items`}</Link>
-                </Text>
-              ) : null}
+              <Inline space="space.200" alignBlock="center" shouldWrap>
+                {team.id ? (
+                  <Button
+                    appearance="primary"
+                    onClick={() => {
+                      setMoved(null);
+                      setPlanOpen(true);
+                    }}
+                  >
+                    Rebalance…
+                  </Button>
+                ) : null}
+                {team.jql && hint.from.accountId ? (
+                  <Text>
+                    <Link href={jqlUrl(personJql(team.jql, hint.from.accountId))}>{`Review ${hint.from.name}'s items`}</Link>
+                  </Text>
+                ) : null}
+              </Inline>
             </Stack>
           </SectionMessage>
         ) : null}
 
+        {/* Kept outside the hint: after a rebalance the hint usually disappears. */}
+        {moved ? <RebalanceResult result={moved} /> : null}
+
         <NextDue items={team.sample} />
       </Stack>
+
+      <ModalTransition>
+        {planOpen ? (
+          <RebalanceModal
+            team={team}
+            onClose={() => setPlanOpen(false)}
+            onApplied={(result) => {
+              setPlanOpen(false);
+              setMoved(result);
+              onRebalanced(); // fresh numbers for every card
+            }}
+          />
+        ) : null}
+      </ModalTransition>
     </Card>
   );
 };
@@ -471,7 +746,7 @@ const WorkloadTab = ({ active, version, onOpenSetup }) => {
       <Stack space="space.300">
         {teams.length > 1 ? <TeamsOverview teams={teams} /> : null}
         {teams.map((team, i) => (
-          <TeamCard key={team.id || `team-${i}`} team={team} />
+          <TeamCard key={team.id || `team-${i}`} team={team} onRebalanced={() => pulse.reload()} />
         ))}
       </Stack>
     );
@@ -575,7 +850,7 @@ const MyWorkTab = ({ active, version, onOpenSetup }) => {
         <Stack space="space.050">
           <Inline space="space.100" alignBlock="center">
             <Heading size="medium">My teams' work</Heading>
-            {work.data ? <Badge appearance="primary">{issues.length}</Badge> : null}
+            {work.data ? <Text color="color.text.subtle">{`(${issues.length})`}</Text> : null}
             {overdueCount > 0 ? <Lozenge appearance="removed">{`${overdueCount} overdue`}</Lozenge> : null}
           </Inline>
           <Text color="color.text.subtle">
