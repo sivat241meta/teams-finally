@@ -234,9 +234,13 @@ export async function removeSample() {
   });
   const data = await res.json();
   let removed = 0;
-  for (const issue of data.issues || []) {
-    const del = await api.asUser().requestJira(route`/rest/api/3/issue/${issue.key}`, { method: 'DELETE' });
-    if (del.ok) removed += 1;
+  const issues = data.issues || [];
+  // Delete five at a time so cleanup finishes in a few seconds.
+  for (let i = 0; i < issues.length; i += 5) {
+    const results = await Promise.all(
+      issues.slice(i, i + 5).map((issue) => api.asUser().requestJira(route`/rest/api/3/issue/${issue.key}`, { method: 'DELETE' }))
+    );
+    removed += results.filter((r) => r.ok).length;
   }
   await kvs.delete('sample:last');
   return { removed };
