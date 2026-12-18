@@ -195,7 +195,7 @@ resolver.define(
     const ids = [...new Set(((req.payload && req.payload.teamIds) || []).map(teamIdFromAri))];
     const alsoInvolves = ids.filter((id) => cache[id]).map((id) => ({ id, name: cache[id].name }));
     const result = await indexIssue(key, { alsoInvolves, notify: true, actorAccountId: req.context.accountId, cache });
-    return { ...(await issueTeamsView(key)), notified: result.notified || 0 };
+    return { ...(await issueTeamsView(key)), notified: result.notified || 0, notifyChannel: result.notifyChannel || null };
   })
 );
 

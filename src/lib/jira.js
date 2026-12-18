@@ -142,3 +142,32 @@ export async function userHasPermission(userClient, permission, issueKey) {
   const data = await res.json();
   return Boolean(data.permissions && data.permissions[permission] && data.permissions[permission].havePermission);
 }
+
+/**
+ * Fallback when Jira's outgoing email is switched off on a site: post an internal comment that
+ * @mentions every member, so they get Jira's in-app (bell) notification instead.
+ * `members` is [{ accountId, name }]. In service projects the comment is marked internal.
+ */
+export async function postMentionComment(client, issueIdOrKey, members, teamNames) {
+  if (!members.length) return;
+  const content = [
+    { type: 'text', text: `New work for ${teamNames}: ` },
+  ];
+  members.slice(0, 50).forEach((m, i) => {
+    if (i > 0) content.push({ type: 'text', text: ' ' });
+    content.push({ type: 'mention', attrs: { id: m.accountId, text: `@${m.name || 'member'}` } });
+  });
+  content.push({ type: 'text', text: ' (sent by Teams, Finally because this team was added to the work item)' });
+  await ok(
+    await client.requestJira(route`/rest/api/3/issue/${issueIdOrKey}/comment`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        body: { type: 'doc', version: 1, content: [{ type: 'paragraph', content }] },
+        // Keeps the comment internal in Jira Service Management projects (ignored elsewhere).
+        properties: [{ key: 'sd.public.comment', value: { internal: true } }],
+      }),
+    }),
+    `Posting team mention on ${issueIdOrKey}`
+  );
+}

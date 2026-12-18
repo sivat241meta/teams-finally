@@ -139,6 +139,7 @@ const App = () => {
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState(null);
   const [notified, setNotified] = useState(null); // set after a successful save
+  const [notifyChannel, setNotifyChannel] = useState(null); // 'email' | 'mention' | null
   const started = useRef(false);
 
   /** Puts fresh data on screen and resets the picker to what is saved. */
@@ -176,6 +177,7 @@ const App = () => {
     const data = res.data || {};
     applyData(data);
     setNotified(Number(data.notified) || 0);
+    setNotifyChannel(data.notifyChannel || null);
   };
 
   // ---- loading / error states
@@ -267,7 +269,11 @@ const App = () => {
         ) : null}
         {notified !== null && !dirty ? (
           <ValidMessage>
-            {notified > 0 ? `Saved. ${plural(notified, 'team member')} emailed.` : 'Saved. No new team members to email.'}
+            {notified > 0
+              ? notifyChannel === 'mention'
+                ? `Saved. ${plural(notified, 'team member')} notified with an @mention (this site's outgoing email is off).`
+                : `Saved. ${plural(notified, 'team member')} emailed.`
+              : 'Saved. No new team members to notify.'}
           </ValidMessage>
         ) : null}
       </Inline>

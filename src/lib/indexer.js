@@ -7,8 +7,8 @@
  */
 import api from '@forge/api';
 import { kvs } from '@forge/kvs';
-import { buildIndexDoc, addedTeamIds, teamIdFromAri, PROPERTY_KEY, jqlString } from './logic';
-import { getIssue, getTeamFieldId, setIndexProperty, notifyUsers, searchIssues, jqlFieldRef } from './jira';
+import { buildIndexDoc, addedTeamIds, teamIdFromAri, PROPERTY_KEY, jqlString, isBotLike } from './logic';
+import { getIssue, getTeamFieldId, setIndexProperty, notifyUsers, postMentionComment, searchIssues, jqlFieldRef } from './jira';
 import { loadTeamCache, rememberTeams } from './teams';
 
 export async function getSettings() {
@@ -45,11 +45,14 @@ export async function indexIssue(issueIdOrKey, opts = {}) {
   await setIndexProperty(app, issue.key, doc);
 
   let notified = 0;
+  let notifyChannel = null;
   const added = addedTeamIds(previous, doc);
   if (opts.notify && added.length && (await getSettings()).notify) {
-    const recipients = new Set();
+    const recipients = new Map();
     for (const teamId of added) {
-      for (const m of (cache[teamId] && cache[teamId].members) || []) recipients.add(m.accountId);
+      for (const m of (cache[teamId] && cache[teamId].members) || []) {
+        if (!isBotLike(m)) recipients.set(m.accountId, m);
+      }
     }
     if (opts.actorAccountId) recipients.delete(opts.actorAccountId);
     const names = added.map((id) => (cache[id] && cache[id].name) || 'your team').join(' + ');
@@ -57,14 +60,26 @@ export async function indexIssue(issueIdOrKey, opts = {}) {
     const subject = `[${names}] New work for your team: ${issue.key} ${summary}`.slice(0, 250);
     const text = `${issue.key} "${summary}" now involves ${names}. You are getting this because you are a member of ${names}. Sent by Teams, Finally.`;
     const html = `<p><b>${escapeHtml(issue.key)}</b> “${escapeHtml(summary)}” now involves <b>${escapeHtml(names)}</b>.</p><p>You are getting this because you are a member of ${escapeHtml(names)}.</p><p style="color:#6B778C">Sent by Teams, Finally</p>`;
-    try {
-      await notifyUsers(app, issue.key, [...recipients], subject, text, html);
-      notified = recipients.size;
-    } catch (e) {
-      console.warn(`Notification failed for ${issue.key}: ${e.message}`);
+    if (recipients.size) {
+      try {
+        await notifyUsers(app, issue.key, [...recipients.keys()], subject, text, html);
+        notified = recipients.size;
+        notifyChannel = 'email';
+      } catch (e) {
+        // Many test and demo sites switch Jira's outgoing email off. Fall back to an @mention comment,
+        // which reaches people through Jira's in-app notifications.
+        console.warn(`Email notification failed for ${issue.key} (${e.message}); falling back to @mentions`);
+        try {
+          await postMentionComment(app, issue.key, [...recipients.values()], names);
+          notified = recipients.size;
+          notifyChannel = 'mention';
+        } catch (e2) {
+          console.warn(`Mention fallback failed for ${issue.key}: ${e2.message}`);
+        }
+      }
     }
   }
-  return { key: issue.key, teams: doc.teamNames, members: doc.members.length, notified, membersKnown: doc.membersKnown };
+  return { key: issue.key, teams: doc.teamNames, members: doc.members.length, notified, notifyChannel, membersKnown: doc.membersKnown };
 }
 
 function escapeHtml(text) {
