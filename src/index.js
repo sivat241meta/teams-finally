@@ -106,7 +106,21 @@ resolver.define(
 
 resolver.define(
   'getPulse',
-  safe(async (req) => pulseForUser(api.asUser(), req.context.accountId))
+  safe(async (req) => {
+    // Per-user cache for 3 minutes so revisiting the page is instant; Refresh always recomputes.
+    const accountId = req.context.accountId;
+    const key = `pulse:cache:${accountId}`;
+    const force = Boolean(req.payload && req.payload.force);
+    if (!force) {
+      const cached = await kvs.get(key);
+      if (cached && cached.generatedAt && Date.now() - Date.parse(cached.generatedAt) < 3 * 60 * 1000) {
+        return { ...cached, cached: true };
+      }
+    }
+    const fresh = await pulseForUser(api.asUser(), accountId);
+    await kvs.set(key, fresh);
+    return fresh;
+  })
 );
 
 resolver.define(
@@ -329,12 +343,12 @@ export async function actionOverloadedTeams(payload, context) {
     const accountId = accountIdFrom(payload, context);
     const base = await siteUrl();
     const pulse = await pulseForUser(api.asUser(), accountId, { limit: 10 });
-    const ranked = [...pulse.teams].sort((a, b) => b.pressure - a.pressure);
+    const ranked = [...pulse.teams].sort((a, b) => (b.pressure ?? -1) - (a.pressure ?? -1));
     return {
       teams: ranked.map((t) => ({
         team: t.name,
         yourTeam: Boolean(t.isMine),
-        pressureScore: t.pressure,
+        pressureScore: t.pressure === null ? 'n/a: this team has no members in Atlassian Teams' : t.pressure,
         open: t.open,
         overdue: t.overdue,
         unassigned: t.unassigned,

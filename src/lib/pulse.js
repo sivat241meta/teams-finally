@@ -19,6 +19,8 @@ export async function teamWorkload(userClient, team) {
   const issues = await searchIssues(userClient, jql, ISSUE_FIELDS, 200);
   const people = (team.members || []).filter((m) => !isBotLike(m));
   const stats = computeWorkload(issues, people, todayIso());
+  // A team with nobody in it has no meaningful pressure score (the work belongs to a stale team).
+  if (!people.length) stats.pressure = null;
   return {
     id: team.id,
     name: team.name,
@@ -73,7 +75,8 @@ export async function pulseForUser(userClient, accountId, { limit = 8 } = {}) {
     .sort(
       (a, b) =>
         Number(b.open > 0) - Number(a.open > 0) ||
-        b.pressure - a.pressure ||
+        Number(b.memberCount > 0) - Number(a.memberCount > 0) ||
+        (b.pressure ?? -1) - (a.pressure ?? -1) ||
         Number(b.isMine) - Number(a.isMine) ||
         a.name.localeCompare(b.name)
     )

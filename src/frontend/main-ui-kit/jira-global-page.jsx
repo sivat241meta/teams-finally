@@ -181,20 +181,25 @@ function useTabData(name, active, version) {
   const [state, setState] = useState({ loading: false, data: null, error: null });
   const requested = useRef(null);
 
-  const load = useCallback(async () => {
-    setState((s) => ({ ...s, loading: true, error: null }));
-    const res = await callResolver(name);
-    setState((s) => ({ loading: false, data: res.error ? s.data : res.data, error: res.error || null }));
-  }, [name]);
+  const load = useCallback(
+    async (payload) => {
+      setState((s) => ({ ...s, loading: true, error: null }));
+      const res = await callResolver(name, payload);
+      setState((s) => ({ loading: false, data: res.error ? s.data : res.data, error: res.error || null }));
+    },
+    [name]
+  );
 
   useEffect(() => {
     if (active && requested.current !== version) {
       requested.current = version;
-      load();
+      // The first load may use the server's short-lived cache; later loads (after a sync or a
+      // sample-data change) always ask for fresh numbers.
+      load(version === 0 ? undefined : { force: true });
     }
   }, [active, version, load]);
 
-  return { ...state, reload: load };
+  return { ...state, reload: () => load({ force: true }) };
 }
 
 // ---------------------------------------------------------------- shared building blocks
