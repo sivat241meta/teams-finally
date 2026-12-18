@@ -162,3 +162,54 @@ export function findTeamByName(teamCache, name) {
 export function isBotLike(member) {
   return /(^|[\s_-])bot($|[\s_-])|^config-|automation|integration/i.test(String((member && member.name) || ''));
 }
+
+/**
+ * Plans which open work items to move so a team's load evens out.
+ *
+ * Repeatedly takes one item from the busiest person (who still has a movable item) and gives it to the
+ * least-busy person, until everyone is within one item of each other or `maxMoves` is reached.
+ * Items not yet started and with the latest due dates are moved first (least disruptive).
+ *
+ * @param {Array} people  team members [{ accountId, name, open }]
+ * @param {Array} issues  open team work [{ key, summary, duedate, assigneeId, inProgress }]
+ * @returns { moves: [{ key, summary, duedate, from:{accountId,name}, to:{accountId,name} }], before, after }
+ */
+export function planRebalance(people, issues, { maxMoves = 6 } = {}) {
+  const byId = new Map((people || []).map((p) => [p.accountId, { accountId: p.accountId, name: p.name, open: p.open }]));
+  const before = [...byId.values()].map((p) => ({ ...p }));
+  const pool = new Map();
+  for (const issue of issues || []) {
+    if (!issue.assigneeId || !byId.has(issue.assigneeId)) continue;
+    if (!pool.has(issue.assigneeId)) pool.set(issue.assigneeId, []);
+    pool.get(issue.assigneeId).push(issue);
+  }
+  for (const list of pool.values()) {
+    list.sort((a, b) => Number(Boolean(a.inProgress)) - Number(Boolean(b.inProgress)) || String(b.duedate || '9999-12-31').localeCompare(String(a.duedate || '9999-12-31')));
+  }
+  const moves = [];
+  while (moves.length < maxMoves && byId.size > 1) {
+    const ranked = [...byId.values()].sort((a, b) => b.open - a.open || a.name.localeCompare(b.name));
+    const lightest = ranked[ranked.length - 1];
+    const donor = ranked.find((p) => p.open - lightest.open > 1 && (pool.get(p.accountId) || []).length > 0);
+    if (!donor) break;
+    const item = pool.get(donor.accountId).shift();
+    moves.push({
+      key: item.key,
+      summary: item.summary,
+      duedate: item.duedate || null,
+      from: { accountId: donor.accountId, name: donor.name },
+      to: { accountId: lightest.accountId, name: lightest.name },
+    });
+    donor.open -= 1;
+    lightest.open += 1;
+  }
+  const after = [...byId.values()].map((p) => ({ ...p })).sort((a, b) => b.open - a.open || a.name.localeCompare(b.name));
+  return { moves, before: before.sort((a, b) => b.open - a.open || a.name.localeCompare(b.name)), after };
+}
+
+/** Ranks candidate assignees by how much open work they already have (fewest first). */
+export function rankAssignees(candidates, loads, currentAssigneeId) {
+  return (candidates || [])
+    .map((c) => ({ ...c, open: loads[c.accountId] ?? 0, isCurrent: c.accountId === currentAssigneeId }))
+    .sort((a, b) => a.open - b.open || a.name.localeCompare(b.name));
+}

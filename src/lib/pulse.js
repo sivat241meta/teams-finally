@@ -3,7 +3,7 @@
  * Always called with the signed-in user's client so people only see issues they are allowed to see.
  */
 import { kvs } from '@forge/kvs';
-import { computeWorkload, jqlString, findTeamByName, isBotLike } from './logic';
+import { computeWorkload, jqlString, findTeamByName, isBotLike, planRebalance } from './logic';
 import { searchIssues } from './jira';
 import { loadTeamCache, cachedUserTeamIds } from './teams';
 
@@ -107,4 +107,26 @@ export async function myTeamsWork(userClient, max = 50) {
 /** Looks up a team by (part of) its name in the cache. */
 export async function teamByName(name) {
   return findTeamByName(await loadTeamCache(), name);
+}
+
+/**
+ * Rebalance plan for one team: which open items to move from the busiest people to the least busy.
+ * Read-only; applying the plan happens in applyRebalance (index.js) after the user confirms.
+ */
+export async function rebalancePlanForTeam(userClient, team) {
+  const jql = `teamId = ${jqlString(team.id)} AND statusCategory != Done ORDER BY duedate DESC`;
+  const issues = await searchIssues(userClient, jql, ISSUE_FIELDS, 200);
+  const people = (team.members || []).filter((m) => !isBotLike(m));
+  const stats = computeWorkload(issues, people, todayIso());
+  const plan = planRebalance(
+    stats.people,
+    issues.map((i) => ({
+      key: i.key,
+      summary: i.fields.summary,
+      duedate: i.fields.duedate || null,
+      assigneeId: i.fields.assignee ? i.fields.assignee.accountId : null,
+      inProgress: Boolean(i.fields.status && i.fields.status.statusCategory && i.fields.status.statusCategory.key === 'indeterminate'),
+    }))
+  );
+  return { teamId: team.id, teamName: team.name, ...plan };
 }

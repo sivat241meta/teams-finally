@@ -18,6 +18,17 @@ modules:
       title: Teams
       icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
 
+  # Team workload on any Jira dashboard
+  jira:dashboardGadget:
+    - key: teams-finally-gadget
+      title: Team workload (Teams, Finally)
+      description: Open, overdue and unassigned work for your Atlassian teams, with a rebalance hint.
+      thumbnail: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
+      resource: main-ui-kit/entry-3
+      render: native
+      resolver:
+        function: resolver
+
   # Jira indexes these fields of the `teamsFinally` issue property, which makes them searchable in JQL.
   jira:entityProperty:
     - key: teams-finally-index
@@ -65,6 +76,9 @@ modules:
         - For a named team's workload, call get-team-workload with the team name.
         - For "which team is overloaded", "who needs help" or comparisons between teams, call find-overloaded-teams.
         - For "who is on team X", call get-team-members.
+        - For "how do we even out team X" or "rebalance team X", call suggest-rebalance, show the suggested moves,
+          and ask the user to confirm. Only after a clear yes, call apply-rebalance for that team.
+        - For "who should take PROC-123" or "who has time for this", call suggest-assignee with the issue key.
         Answer in short, plain sentences. Lead with the key number. Show work items as links using the url field.
         When an action returns a rebalanceSuggestion, mention it as a suggestion, never as an instruction.
         If an action returns found=false, list the known team names it returns and ask which one the user meant.
@@ -75,11 +89,15 @@ modules:
         - Which of my teams is overloaded this week?
         - What is my team working on?
         - Who is on the Legal team?
+        - How do we rebalance the Legal team?
       actions:
         - get-team-workload
         - list-my-teams-work
         - find-overloaded-teams
         - get-team-members
+        - suggest-rebalance
+        - apply-rebalance
+        - suggest-assignee
 
   action:
     - key: get-team-workload
@@ -133,6 +151,46 @@ modules:
           required: true
           description: The name of the Atlassian team.
 
+    - key: suggest-rebalance
+      name: Suggest team rebalance
+      function: action-suggest-rebalance
+      actionVerb: GET
+      description: |
+        Suggests which open work items to move from the busiest members of one Atlassian team to the least busy,
+        with the load per person before and after. Makes no changes.
+      inputs:
+        teamName:
+          title: Team name
+          type: string
+          required: true
+          description: The name of the Atlassian team to rebalance.
+    - key: apply-rebalance
+      name: Apply team rebalance
+      function: action-apply-rebalance
+      actionVerb: UPDATE
+      description: |
+        Re-assigns the work items suggested by suggest-rebalance for one team, as the current user. Only call this
+        after showing the suggested moves and getting the user's explicit confirmation.
+      inputs:
+        teamName:
+          title: Team name
+          type: string
+          required: true
+          description: The name of the Atlassian team whose suggested moves should be applied.
+    - key: suggest-assignee
+      name: Suggest assignee
+      function: action-suggest-assignee
+      actionVerb: GET
+      description: |
+        Ranks the members of a work item's teams (its Team plus "Also involves" teams) by how much open work they
+        already have, so the least-loaded person can take it. Makes no changes.
+      inputs:
+        issueKey:
+          title: Work item key
+          type: string
+          required: true
+          description: The Jira work item key, for example PROC-151.
+
   rovo:mcp:
     - key: teams-finally-mcp
       name: Teams Finally
@@ -141,6 +199,8 @@ modules:
         - list-my-teams-work
         - find-overloaded-teams
         - get-team-members
+        - suggest-rebalance
+        - suggest-assignee
 
   function:
     - key: resolver
@@ -158,6 +218,12 @@ modules:
       handler: index.actionOverloadedTeams
     - key: action-team-members
       handler: index.actionTeamMembers
+    - key: action-suggest-rebalance
+      handler: index.actionSuggestRebalance
+    - key: action-apply-rebalance
+      handler: index.actionApplyRebalance
+    - key: action-suggest-assignee
+      handler: index.actionSuggestAssignee
 
 resources:
   - key: main-ui-kit
@@ -165,6 +231,7 @@ resources:
     entry:
       entry: jira-global-page.jsx
       entry-2: jira-issue-panel.jsx
+      entry-3: jira-dashboard-gadget.jsx
 
 permissions:
   scopes:

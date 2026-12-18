@@ -11,10 +11,10 @@ import api, { route } from '@forge/api';
 import { kvs } from '@forge/kvs';
 import { refreshTeams, loadTeamCache } from './lib/teams';
 import { indexIssue, sweep, getSettings } from './lib/indexer';
-import { pulseForUser, myTeamsWork, teamWorkload, teamByName } from './lib/pulse';
+import { pulseForUser, myTeamsWork, teamWorkload, teamByName, rebalancePlanForTeam } from './lib/pulse';
 import { listProjects, loadSample, removeSample } from './lib/sample';
 import { getIssue, getTeamFieldId, userHasPermission } from './lib/jira';
-import { teamIdFromAri, jqlString, PROPERTY_KEY } from './lib/logic';
+import { teamIdFromAri, jqlString, PROPERTY_KEY, isBotLike, rankAssignees } from './lib/logic';
 
 const resolver = new Resolver();
 
@@ -166,6 +166,134 @@ resolver.define(
     const next = { ...(await getSettings()), notify: Boolean(req.payload && req.payload.notify) };
     await kvs.set('settings', next);
     return next;
+  })
+);
+
+// ---------------------------------------------------------------- rebalance (Workload tab + Rovo)
+
+/** Assigns one work item as the signed-in user (Jira checks the user's Assign permission itself). */
+async function assignAsUser(issueKey, accountId) {
+  const res = await api.asUser().requestJira(route`/rest/api/3/issue/${issueKey}/assignee`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ accountId }),
+  });
+  if (!res.ok) {
+    const detail = (await res.text().catch(() => '')).slice(0, 160);
+    throw new Error(`Could not assign ${issueKey} (${res.status}) ${detail}`);
+  }
+}
+
+/**
+ * Re-computes the plan on the server (never trusts the client's list) and applies only the moves
+ * whose keys the user confirmed.
+ */
+async function applyRebalanceForTeam(team, confirmedKeys) {
+  const plan = await rebalancePlanForTeam(api.asUser(), team);
+  const wanted = confirmedKeys ? new Set(confirmedKeys) : null;
+  const applied = [];
+  const failed = [];
+  for (const move of plan.moves) {
+    if (wanted && !wanted.has(move.key)) continue;
+    try {
+      await assignAsUser(move.key, move.to.accountId);
+      applied.push(move);
+    } catch (e) {
+      failed.push({ ...move, error: e.message });
+    }
+  }
+  return { teamName: team.name, applied, failed };
+}
+
+resolver.define(
+  'getRebalancePlan',
+  safe(async (req) => {
+    const cache = await loadTeamCache();
+    const team = cache[req.payload && req.payload.teamId];
+    if (!team) return { error: 'Unknown team. Sync teams and try again.' };
+    return rebalancePlanForTeam(api.asUser(), team);
+  })
+);
+
+resolver.define(
+  'applyRebalance',
+  safe(async (req) => {
+    const cache = await loadTeamCache();
+    const team = cache[req.payload && req.payload.teamId];
+    if (!team) return { error: 'Unknown team. Sync teams and try again.' };
+    const keys = (req.payload && req.payload.keys) || [];
+    if (!keys.length) return { error: 'Nothing selected to move.' };
+    const result = await applyRebalanceForTeam(team, keys);
+    await clearPulseCache(req);
+    return result;
+  })
+);
+
+// ---------------------------------------------------------------- who should take this? (issue panel + Rovo)
+
+/** Open-work count per person (as the signed-in user, so only visible work is counted). */
+async function openLoads(accountIds) {
+  const loads = {};
+  for (let i = 0; i < accountIds.length; i += 5) {
+    await Promise.all(
+      accountIds.slice(i, i + 5).map(async (id) => {
+        const res = await api.asUser().requestJira(route`/rest/api/3/search/approximate-count`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jql: `assignee = ${jqlString(id)} AND statusCategory != Done` }),
+        });
+        loads[id] = res.ok ? (await res.json()).count || 0 : 0;
+      })
+    );
+  }
+  return loads;
+}
+
+/** Ranks the members of the issue's teams by current open work. */
+async function assigneeSuggestion(issueKey) {
+  const view = await issueTeamsView(issueKey);
+  const issue = await getIssue(api.asUser(), issueKey, null);
+  const currentId = issue.fields.assignee ? issue.fields.assignee.accountId : null;
+  const seen = new Map();
+  for (const team of view.teams) {
+    for (const m of team.members) {
+      if (isBotLike(m)) continue;
+      if (!seen.has(m.accountId)) seen.set(m.accountId, { accountId: m.accountId, name: m.name, teams: [] });
+      seen.get(m.accountId).teams.push(team.name);
+    }
+  }
+  const candidates = [...seen.values()].slice(0, 20);
+  const ranked = rankAssignees(candidates, await openLoads(candidates.map((c) => c.accountId)), currentId);
+  return {
+    issueKey: view.issueKey,
+    currentAssignee: issue.fields.assignee ? { accountId: currentId, name: issue.fields.assignee.displayName } : null,
+    suggestions: ranked.slice(0, 5),
+    canAssign: await userHasPermission(api.asUser(), 'ASSIGN_ISSUES', view.issueKey).catch(() => false),
+  };
+}
+
+resolver.define(
+  'getAssigneeSuggestion',
+  safe(async (req) => {
+    const key = contextIssueKey(req);
+    if (!key) return { error: 'No work item in context.' };
+    return assigneeSuggestion(key);
+  })
+);
+
+resolver.define(
+  'assignSuggested',
+  safe(async (req) => {
+    const key = contextIssueKey(req);
+    if (!key) return { error: 'No work item in context.' };
+    const target = req.payload && req.payload.accountId;
+    const current = await assigneeSuggestion(key);
+    if (!current.suggestions.some((s) => s.accountId === target)) {
+      return { error: 'That person is not on a team for this work item.' };
+    }
+    await assignAsUser(current.issueKey, target);
+    await clearPulseCache(req);
+    return assigneeSuggestion(key);
   })
 );
 
@@ -385,6 +513,58 @@ export async function actionTeamMembers(payload) {
       memberCount: (team.members || []).length,
       members: (team.members || []).map((m) => m.name),
       lastRefreshed: team.refreshedAt,
+    };
+  } catch (e) {
+    return { error: e.message };
+  }
+}
+
+/** Action: suggest how to even out one team's workload (read-only). Input: teamName. */
+export async function actionSuggestRebalance(payload) {
+  try {
+    const team = await teamByName(payload && payload.teamName);
+    if (!team) return { found: false, message: `No team called "${payload && payload.teamName}". Known teams: ${(await knownTeamNames()).join(', ')}` };
+    const base = await siteUrl();
+    const plan = await rebalancePlanForTeam(api.asUser(), team);
+    return {
+      team: team.name,
+      suggestedMoves: plan.moves.map((m) => ({ key: m.key, summary: m.summary, from: m.from.name, to: m.to.name, url: `${base}/browse/${m.key}` })),
+      before: plan.before.map((p) => `${p.name}: ${p.open}`),
+      after: plan.after.map((p) => `${p.name}: ${p.open}`),
+      note: plan.moves.length ? 'Ask the user to confirm before applying these moves with apply-rebalance.' : 'The team is already balanced.',
+    };
+  } catch (e) {
+    return { error: e.message };
+  }
+}
+
+/** Action: apply the suggested moves for one team, as the user (UPDATE). Input: teamName. */
+export async function actionApplyRebalance(payload) {
+  try {
+    const team = await teamByName(payload && payload.teamName);
+    if (!team) return { found: false, message: `No team called "${payload && payload.teamName}".` };
+    const result = await applyRebalanceForTeam(team, null);
+    return {
+      team: team.name,
+      moved: result.applied.map((m) => `${m.key} ${m.from.name} → ${m.to.name}`),
+      failed: result.failed.map((m) => `${m.key}: ${m.error}`),
+    };
+  } catch (e) {
+    return { error: e.message };
+  }
+}
+
+/** Action: who on the work item's teams has the least open work. Input: issueKey. */
+export async function actionSuggestAssignee(payload) {
+  try {
+    const key = (payload && (payload.issueKey || (payload.context && payload.context.jira && payload.context.jira.issueKey))) || null;
+    if (!key) return { error: 'Which work item? Give an issue key such as PROC-151.' };
+    const s = await assigneeSuggestion(String(key).toUpperCase());
+    return {
+      issueKey: s.issueKey,
+      currentAssignee: s.currentAssignee ? s.currentAssignee.name : 'Unassigned',
+      bestFit: s.suggestions[0] ? `${s.suggestions[0].name} (${s.suggestions[0].open} open)` : null,
+      ranked: s.suggestions.map((x) => `${x.name}: ${x.open} open (${x.teams.join(', ')})`),
     };
   } catch (e) {
     return { error: e.message };
